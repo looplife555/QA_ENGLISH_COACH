@@ -12,7 +12,7 @@ import math
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
-from .ephemeris import compute_day
+from .ephemeris import compute_day, compute_moon_day
 from .strategies import Action, Signal, Strategy, default_strategies
 
 
@@ -135,51 +135,73 @@ def _group_by_day(prices: list[dict]) -> list[tuple]:
     return groups
 
 
+def _executions(strategy: Strategy, prices: list[dict], astro_by_day: dict,
+                groups: list[tuple], moon_cache: dict):
+    """Yield (snapshot, exec_price, bars) for a strategy.
+
+    Day-driven strategies get one execution per calendar day (snapshot from
+    the full ephemeris, executed at the day's first bar close). Intraday
+    strategies get one execution per bar (Moon-only snapshot, executed at
+    that bar's close) so they can act on lunar transitions within a day.
+    """
+    if strategy.intraday:
+        for point in prices:
+            dt = point["date"]
+            if dt not in moon_cache:
+                moon_cache[dt] = compute_moon_day(dt)
+            yield moon_cache[dt], point["close"], [point]
+    else:
+        for day_date, bars in groups:
+            yield astro_by_day[day_date], bars[0]["close"], bars
+
+
 def _run_one(name: str, label: str, description: str, strategy: Strategy,
              prices: list[dict], astro_by_day: dict, groups: list[tuple],
-             initial: float, fee_bps: float, bars_per_year: int = 365) -> StrategyResult:
-    """Run one strategy. Astrological signals are day-driven: the strategy is
-    consulted once per calendar day and the resulting position transition is
-    executed at the close of that day's FIRST bar (the earliest possible
-    execution), while equity is tracked at every bar's close."""
+             initial: float, fee_bps: float, bars_per_year: int = 365,
+             moon_cache: dict | None = None) -> StrategyResult:
+    """Run one strategy. Day-driven strategies are consulted once per calendar
+    day and execute at that day's first bar close; intraday strategies are
+    consulted at every bar with a Moon-only snapshot and execute at that
+    bar's close. Equity is tracked at every bar's close."""
     cash, shares = initial, 0.0
     position = False
     equity: list[dict] = []
     trades: list[Trade] = []
     signals_out: list[dict] = []
     open_trade: Trade | None = None
+    moon_cache = moon_cache if moon_cache is not None else {}
 
     fee = 1.0 + fee_bps / 10000.0
     history: list[float] = []
-    for day_date, bars in groups:
-        a = astro_by_day[day_date]
-        first_price = bars[0]["close"]
-        history.append(first_price)
-        sig = strategy.on_day(a, first_price, history)
+    last_snapshot = None
+    for a, price, bars in _executions(strategy, prices, astro_by_day, groups, moon_cache):
+        last_snapshot = a
+        history.append(price)
+        sig = strategy.on_day(a, price, history)
 
         if sig.action == Action.BUY and not position:
-            shares = cash / (first_price * fee)
+            shares = cash / (price * fee)
             cash = 0.0
             position = True
-            open_trade = Trade(a.date, None, first_price, None, None, sig.reason)
-            signals_out.append({"date": day_date.isoformat(), "action": "BUY",
+            open_trade = Trade(a.date, None, price, None, None, sig.reason)
+            signals_out.append({"date": a.date.date().isoformat(), "action": "BUY",
                                 "confidence": sig.confidence, "reason": sig.reason})
         elif sig.action == Action.SELL and position:
-            cash = shares * first_price * fee
+            cash = shares * price * fee
             shares = 0.0
             position = False
             open_trade.exit_date = a.date
-            open_trade.exit_price = first_price
-            open_trade.return_pct = (first_price / open_trade.entry_price - 1.0) * 100.0
+            open_trade.exit_price = price
+            open_trade.return_pct = (price / open_trade.entry_price - 1.0) * 100.0
             trades.append(open_trade)
             open_trade = None
-            signals_out.append({"date": day_date.isoformat(), "action": "SELL",
+            signals_out.append({"date": a.date.date().isoformat(), "action": "SELL",
                                 "confidence": sig.confidence, "reason": sig.reason})
 
         for bar in bars:
             value = cash + shares * bar["close"]
             equity.append({
-                "date": day_date.isoformat(),
+                "date": a.date.date().isoformat(),
                 "value": round(value, 2),
                 "price": bar["close"],
                 "in_market": position,
@@ -187,7 +209,7 @@ def _run_one(name: str, label: str, description: str, strategy: Strategy,
     # Close any open trade at the last price for metric completeness.
     if open_trade is not None and equity:
         last_price = equity[-1]["price"]
-        open_trade.exit_date = astro_by_day[groups[-1][0]].date
+        open_trade.exit_date = last_snapshot.date
         open_trade.exit_price = last_price
         open_trade.return_pct = (last_price / open_trade.entry_price - 1.0) * 100.0
         trades.append(open_trade)
@@ -212,9 +234,12 @@ def _clone(strat: Strategy) -> Strategy:
 def _combined_result(strategies: list[Strategy], results: list[StrategyResult],
                      prices: list[dict], astro_by_day: dict, groups: list[tuple],
                      initial: float, fee_bps: float,
-                     bars_per_year: int = 365) -> StrategyResult:
+                     bars_per_year: int = 365,
+                     moon_cache: dict | None = None) -> StrategyResult:
     """Aggregate: confidence-weighted vote across all strategies (day-driven,
-    like _run_one, on fresh strategy clones)."""
+    on fresh strategy clones). Intraday strategies contribute their
+    first-bar state to the vote; their full per-bar signals are used in
+    their own per-strategy run."""
     cash, shares = initial, 0.0
     position = False
     equity: list[dict] = []
@@ -223,18 +248,24 @@ def _combined_result(strategies: list[Strategy], results: list[StrategyResult],
     fee = 1.0 + fee_bps / 10000.0
     open_trade: Trade | None = None
     history: list[float] = []
+    moon_cache = moon_cache if moon_cache is not None else {}
     clones = [_clone(s) for s in strategies]
 
     for day_date, bars in groups:
         a = astro_by_day[day_date]
         first_price = bars[0]["close"]
+        first_dt = bars[0]["date"]
+        if first_dt not in moon_cache:
+            moon_cache[first_dt] = compute_moon_day(first_dt)
+        moon_a = moon_cache[first_dt]
         history.append(first_price)
         # Confidence-weighted vote across all strategies (fresh clones so
         # the per-strategy runs keep their state).
         score = 0.0
         notes: list[str] = []
         for strat in clones:
-            sig = strat.on_day(a, first_price, history)
+            snap = moon_a if strat.intraday else a
+            sig = strat.on_day(snap, first_price, history)
             if sig.action == Action.BUY:
                 score += sig.confidence
                 notes.append(f"{strat.label}: buy")
@@ -318,11 +349,13 @@ def run_backtest(
         d: compute_day(datetime(d.year, d.month, d.day, tzinfo=timezone.utc))
         for d, _ in groups
     }
+    moon_cache: dict = {}  # bar datetime -> Moon-only snapshot (intraday strategies)
 
     results: list[StrategyResult] = []
     for strat in strategies:
         res = _run_one(strat.name, strat.label, strat.description, strat,
-                       prices, astro_by_day, groups, initial_cash, fee_bps, bars_per_year)
+                       prices, astro_by_day, groups, initial_cash, fee_bps,
+                       bars_per_year, moon_cache)
         results.append(res)
 
     # Buy & hold benchmark.
@@ -339,5 +372,5 @@ def run_backtest(
     bh_metrics["total_return_pct"] = round(bh_return, 2)
 
     combined = _combined_result(strategies, results, prices, astro_by_day, groups,
-                                initial_cash, fee_bps, bars_per_year)
+                                initial_cash, fee_bps, bars_per_year, moon_cache)
     return BacktestReport(results=results, buy_and_hold=bh_metrics, combined=combined)

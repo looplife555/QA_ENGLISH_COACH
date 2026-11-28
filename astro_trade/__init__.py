@@ -32,6 +32,7 @@ from .strategies import (
     BradleySiderographStrategy,
     GannPlanetaryLevelStrategy,
     VedicNakshatraStrategy,
+    VedicNakshatraIntradayStrategy,
     SunIngressSeasonStrategy,
     default_strategies,
 )
@@ -59,6 +60,7 @@ __all__ = [
     "BradleySiderographStrategy",
     "GannPlanetaryLevelStrategy",
     "VedicNakshatraStrategy",
+    "VedicNakshatraIntradayStrategy",
     "SunIngressSeasonStrategy",
     "default_strategies",
     "run_backtest",

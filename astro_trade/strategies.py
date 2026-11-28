@@ -57,6 +57,9 @@ class Strategy:
     name = "base"
     label = "Base"
     description = ""
+    # When True, the engine evaluates this strategy at every bar (with a
+    # Moon-only snapshot) instead of once per calendar day.
+    intraday = False
 
     def __init__(self) -> None:
         self.state: dict = {}
@@ -560,6 +563,22 @@ class VedicNakshatraStrategy(Strategy):
         return Signal(Action.HOLD, 0.0, f"{nak} - clear, in-market", {"nakshatra": nak})
 
 
+class VedicNakshatraIntradayStrategy(VedicNakshatraStrategy):
+    """Intraday variant of the Vedic timing strategy.
+
+    The Moon crosses a nakshatra boundary roughly once per day, at a random
+    hour - a day-driven snapshot (00:00 UTC) can miss the exact transition.
+    Evaluating the Moon at every bar lets this strategy flatten the instant
+    a blocked mansion begins and re-enter the instant it clears, which is
+    where the finer timeframes pay off.
+    """
+
+    name = "vedic_nakshatra_intraday"
+    label = "Vedic Nakshatra (Intraday)"
+    description = "Intraday nakshatra timing: blocked mansions and lunar-volatility gate at every bar."
+    intraday = True
+
+
 # ---------------------------------------------------------------------------
 # 12. Sun Ingress Season  (port of gann-and-financial-astrology-indicators)
 # ---------------------------------------------------------------------------
@@ -609,6 +628,6 @@ def default_strategies() -> list[Strategy]:
         MoontraderScoreStrategy(),
         BradleySiderographStrategy(),
         GannPlanetaryLevelStrategy(),
-        VedicNakshatraStrategy(),
+        VedicNakshatraIntradayStrategy(),
         SunIngressSeasonStrategy(),
     ]
