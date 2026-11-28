@@ -374,3 +374,113 @@ def run_backtest(
     combined = _combined_result(strategies, results, prices, astro_by_day, groups,
                                 initial_cash, fee_bps, bars_per_year, moon_cache)
     return BacktestReport(results=results, buy_and_hold=bh_metrics, combined=combined)
+
+
+def live_direction(
+    prices: list[dict],
+    strategies: list[Strategy] | None = None,
+    fee_bps: float = 10.0,
+    vote_threshold: float = 1.5,
+) -> dict:
+    """Evaluate every strategy at the *latest* bar and return a live
+    consensus direction (BUY / SELL / HOLD) for intraday / margin use.
+
+    This is the "what should I do today" signal. Each strategy is fed
+    the full price history so its stateful logic (MA crosses, phase
+    tracking, panchang gates) is correct, and the *last* signal each
+    strategy produces is captured. Those are combined with the same
+    confidence-weighted vote the backtest uses, yielding one bullet
+    direction plus the per-strategy breakdown for the live session.
+
+    Returns a dict with: direction, confidence, score, price, date,
+    timeframe, counts, panchang, and per-strategy signals.
+    """
+    strategies = strategies or default_strategies()
+    if not prices:
+        return {"error": "no price data"}
+
+    groups = _group_by_day(prices)
+    astro_by_day = {
+        d: compute_day(datetime(d.year, d.month, d.day, tzinfo=timezone.utc))
+        for d, _ in groups
+    }
+    moon_cache: dict = {}
+
+    last_bar = prices[-1]
+    current_price = last_bar["close"]
+    current_dt = last_bar["date"]
+
+    per_strategy: list[dict] = []
+    for strat in strategies:
+        history: list[float] = []
+        last_sig: Signal | None = None
+        for a, price, _bars in _executions(strat, prices, astro_by_day,
+                                           groups, moon_cache):
+            history.append(price)
+            last_sig = strat.on_day(a, price, history)
+        action = last_sig.action.value if last_sig else "HOLD"
+        per_strategy.append({
+            "name": strat.name,
+            "label": strat.label,
+            "description": strat.description,
+            "intraday": strat.intraday,
+            "action": action,
+            "confidence": round(last_sig.confidence if last_sig else 0.0, 3),
+            "reason": last_sig.reason if last_sig else "",
+        })
+
+    buy_score = sum(s["confidence"] for s in per_strategy if s["action"] == "BUY")
+    sell_score = sum(s["confidence"] for s in per_strategy if s["action"] == "SELL")
+    net = buy_score - sell_score
+    n_buy = sum(1 for s in per_strategy if s["action"] == "BUY")
+    n_sell = sum(1 for s in per_strategy if s["action"] == "SELL")
+    n_hold = sum(1 for s in per_strategy if s["action"] == "HOLD")
+
+    if net >= vote_threshold:
+        direction = "BUY"
+    elif net <= -vote_threshold:
+        direction = "SELL"
+    else:
+        direction = "HOLD"
+
+    # Confidence: net vote strength relative to the total confidence cast.
+    total_conf = buy_score + sell_score
+    confidence = round(abs(net) / total_conf, 3) if total_conf > 0 else 0.0
+
+    # Today's panchang (local, from ephemeris) - the drivers of the
+    # panchang-based strategies, shown next to the direction bullet.
+    try:
+        from .panchang import compute_panchang
+        pc = compute_panchang(current_dt)
+        panchang = {
+            "date": current_dt.date().isoformat(),
+            "tithi": pc.tithi,
+            "nakshatra": pc.nakshatra,
+            "nakshatra_pada": pc.nakshatra_pada,
+            "yoga": pc.yoga,
+            "karana": pc.karana,
+            "vara": pc.vara,
+            "yoga_auspicious": pc.yoga_auspicious,
+            "karana_favorable": pc.karana_favorable,
+            "is_new_moon": pc.is_new_moon,
+            "is_full_moon": pc.is_full_moon,
+            "summary": pc.summary(),
+            "source": "local ephemeris",
+        }
+    except Exception:
+        panchang = {}
+
+    return {
+        "direction": direction,
+        "confidence": confidence,
+        "score": round(net, 3),
+        "buy_score": round(buy_score, 3),
+        "sell_score": round(sell_score, 3),
+        "counts": {"buy": n_buy, "sell": n_sell, "hold": n_hold},
+        "price": current_price,
+        "date": current_dt.date().isoformat(),
+        "datetime": current_dt.isoformat(),
+        "strategies_total": len(per_strategy),
+        "panchang": panchang,
+        "signals": per_strategy,
+    }
