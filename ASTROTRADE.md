@@ -44,6 +44,38 @@ blocked mansion begins and re-entering the instant it clears. (The
 day-driven `VedicNakshatraStrategy` class is kept for A/B comparison; on
 daily bars both produce identical signals and results.)
 
+## Traditional indicator strategies (`astro_trade/indicators.py`)
+
+Pure-TA strategies (no astrology), implemented on the same engine:
+
+| Strategy | Rule |
+|---|---|
+| **SMA Cross (TA)** | Long on SMA20 crossing above SMA60, out on the opposite cross |
+| **EMA Cross (TA)** | Long on EMA12 crossing above EMA26 |
+| **RSI Mean Reversion (TA)** | Long on RSI < 30 (oversold), out on RSI > 70 (overbought) |
+| **Fibonacci Retracement (TA)** | In an uptrend, buy the pullback into the 38.2–61.8% retracement band of the recent 60-bar swing; sell at the prior swing high or on trend break |
+
+## Hybrid strategies — astrology + indicators combined
+
+`HybridStrategy` pairs an astrology strategy with an indicator strategy:
+
+- **Entry**: the astrology signal leads, the indicator gates it — a BUY
+  fires when astro signals BUY and the indicator is *not* signalling SELL
+  (`entry_mode="astro_lead"`; `"both"` requires a strict double-BUY).
+- **Exit**: fires SELL when **either** source signals SELL.
+
+Concrete hybrids in the lineup:
+
+| Hybrid | Pair |
+|---|---|
+| **Hybrid: Astro Trend + EMA** | Astro trend window (fast-planet aspects) + EMA 12/26 cross |
+| **Hybrid: Lunar + SMA** | New Moon / Full Moon cycle + SMA 20/60 cross |
+| **Hybrid: Fibonacci + Moon Phase** | Fibonacci retracement pullbacks + waxing growth arc |
+
+The 1-year study shows the hybrids shine at intraday timeframes — e.g.
+**Lunar + SMA at hourly: +110.3%, Sharpe 2.17, 81.8% win rate**, the best
+single result across all strategies and timeframes.
+
 ## Astronomy core (`astro_trade/ephemeris.py`)
 
 - Geocentric **ecliptic longitudes** and **declinations** of the 7 classical
@@ -123,9 +155,11 @@ for r in report.results:
 ```
 astro_trade/
   ephemeris.py    astronomy/astrology core (planets, phases, retrogrades, aspects, eclipses, natal charts)
-  strategies.py   the 6 astrological strategies + combined vote
+  indicators.py   traditional TA indicators (SMA, EMA, RSI, Fibonacci levels)
+  strategies.py   all strategies: astrology concepts, TA strategies, astrology+indicator hybrids
   engine.py       backtest engine and performance metrics
-  data.py         CSV loader + synthetic price series
+  data.py         CSV loader + synthetic price series (multi-timeframe)
   app.py          FastAPI dashboard (self-contained HTML/JS)
 run_astro_trade.py  entry point (port 8100, override with ASTRO_PORT)
+backtest_tf.py      multi-timeframe BTC/USD backtest CLI
 ```
