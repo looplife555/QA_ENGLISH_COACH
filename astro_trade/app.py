@@ -19,6 +19,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from .data import DATASETS, get_dataset, load_csv, synthetic_series
 from .engine import run_backtest
 from .ephemeris import compute_day, next_events
+from .live import fetch_panchang, panchang_summary, live_dataset_choices
 from .strategies import default_strategies
 
 UPLOAD_DIR = Path(os.environ.get("ASTRO_UPLOAD_DIR", "data/uploads"))
@@ -31,6 +32,8 @@ _uploads: dict[str, list[dict]] = {}
 
 def _dataset_choices() -> list[dict]:
     choices = [{"id": k, "name": v["name"]} for k, v in DATASETS.items()]
+    # Live Binance sources (real BTC/USDT & ETH/USDT, no API key).
+    choices.extend(live_dataset_choices())
     for name, rows in _uploads.items():
         span = (rows[-1]["date"] - rows[0]["date"]).days
         choices.append({"id": name, "name": f"{name} (uploaded, {span}d)"})
@@ -40,6 +43,21 @@ def _dataset_choices() -> list[dict]:
 @app.get("/api/datasets")
 def api_datasets():
     return {"datasets": _dataset_choices()}
+
+
+@app.get("/api/panchang")
+def api_panchang(city: str = "mumbai"):
+    """Today's Vedic Panchang from Nitya Panchangam (free, no API key).
+
+    Returns tithi, nakshatra, yoga, karana, sunrise/sunset and muhurta
+    (rahu kalam, yamagandam, abhijit) plus Sun/Moon longitudes - the
+    daily planetary options the Vedic strategies are built around.
+    Falls back to None (HTTP 503) if the free API is unreachable.
+    """
+    data = fetch_panchang(city=city)
+    if data is None:
+        return JSONResponse({"error": "Panchang service unreachable"}, status_code=503)
+    return {"panchang": panchang_summary(data)}
 
 
 @app.get("/api/calendar")
@@ -72,7 +90,7 @@ async def api_upload(file: UploadFile = File(...)):
 
 @app.get("/api/backtest")
 def api_backtest(dataset: str = "btc", fee: float = 10.0):
-    if dataset in DATASETS:
+    if dataset in DATASETS or dataset in ("btc_live", "eth_live"):
         prices = get_dataset(dataset)
     elif dataset in _uploads:
         prices = _uploads[dataset]
@@ -227,6 +245,11 @@ backtests on synthetic or user-supplied data.</div>
   </div>
 
   <div class="panel">
+    <h2>Today's Panchang <span class="muted" style="font-weight:400;text-transform:none;letter-spacing:0">· live from Nitya Panchangam (free)</span></h2>
+    <div id="panchang" class="muted">Loading panchang…</div>
+  </div>
+
+  <div class="panel">
     <h2>Strategy performance <span class="muted" style="text-transform:none">(click a row to see its signals)</span></h2>
     <table>
       <thead><tr>
@@ -269,6 +292,37 @@ async function init() {
   $("calendar").innerHTML = cal.events.map(e =>
     `<div class="ev"><span class="d">${e.date}</span> ${e.detail}</div>`).join("") ||
     `<div class="muted">No events in the next 60 days.</div>`;
+  loadPanchang();
+}
+
+async function loadPanchang() {
+  const el = $("panchang");
+  try {
+    const r = await fetch("/api/panchang?city=mumbai");
+    if (!r.ok) throw new Error("panchang unavailable");
+    const d = await r.json();
+    const p = d.panchang || {};
+    if (!p.date) throw new Error("no panchang data");
+    el.innerHTML =
+      `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px 18px">` +
+      item("Date", p.date) + item("Tithi", p.tithi) +
+      item("Nakshatra", p.nakshatra + (p.nakshatra_pada ? ` (pada ${p.nakshatra_pada})` : "")) +
+      item("Yoga", p.yoga) + item("Karana", p.karana) + item("Vara", p.vara) +
+      item("Sunrise", p.sunrise) + item("Sunset", p.sunset) +
+      item("Rahu Kalam", p.rahu_kalam) + item("Yamagandam", p.yamagandam) +
+      item("Abhijit Muhurtam", p.abhijit_muhurtam) +
+      item("Sun long.", p.sun_longitude != null ? p.sun_longitude + "°" : "—") +
+      item("Moon long.", p.moon_longitude != null ? p.moon_longitude + "°" : "—") +
+      `</div>`;
+    el.className = "";
+  } catch (e) {
+    el.textContent = "Panchang service unreachable right now - Vedic signals fall back to the built-in ephemeris.";
+    el.className = "muted";
+  }
+}
+function item(label, value) {
+  return `<div><div class="muted" style="font-size:11.5px">${label}</div>` +
+         `<div style="font-weight:600">${value || "—"}</div></div>`;
 }
 
 async function run() {
