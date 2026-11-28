@@ -6,6 +6,7 @@ venv/
 
 # AstroTrade uploads and runtime data
 data/uploads/
+data/backtest_*.csv
 
 # OS
 .DS_Store

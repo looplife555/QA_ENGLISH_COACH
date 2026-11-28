@@ -50,18 +50,36 @@ Plus a **Combined** strategy: a confidence-weighted vote across all twelve
 
 ## Data (`astro_trade/data.py`)
 
-- `synthetic_series()` — seeded, regime-cyclic price paths so the lab runs
-  offline (`btc`, `eth` demo datasets, 4 years of daily data).
+- `synthetic_series()` — seeded, regime-cyclic daily price paths so the lab
+  runs offline (`btc`, `eth` demo datasets, 4 years of daily data).
+- `synthetic_series_tf(timeframe, ...)` — seeded BTC/USD series at `1d`,
+  `4h` or `1h` bars with volatility scaled to the bar length.
 - `load_csv()` — load your own price history (`date,close` columns).
 - Upload a CSV from the dashboard; it is stored under `data/uploads/`.
 
 ## Engine (`astro_trade/engine.py`)
 
-Long/flat, fee-aware backtest. Signal on day *t* executes at day *t*'s close
-(astrological events are dated in advance, so no look-ahead bias). Per
-strategy: equity curve, trades with reasons, and metrics — total return, CAGR,
-max drawdown, Sharpe, trade count, win rate, profit factor, exposure — plus a
-buy-and-hold benchmark.
+Long/flat, fee-aware backtest. Signals are **day-driven**: each calendar day
+gets one ephemeris snapshot, the strategy is consulted once, and the position
+transition executes at that day's first bar close (astrological events are
+dated in advance, so no look-ahead bias). Works on **daily and intraday
+bars** — Sharpe is annualized by the bar frequency. Per strategy: equity
+curve, trades with reasons, and metrics — total return, CAGR, max drawdown,
+Sharpe, trade count, win rate, profit factor, exposure — plus a buy-and-hold
+benchmark.
+
+## Multi-timeframe backtest (`backtest_tf.py`)
+
+Runs all strategies on 1 year of BTC/USD (synthetic, seeded) at daily,
+4-hour and hourly bars, prints a comparison table and writes
+`data/backtest_btc_1y_timeframes.csv`:
+
+```bash
+.venv/bin/python backtest_tf.py --tf 1d,4h,1h --days 365 --fee 10
+```
+
+Higher timeframes let the day-driven signals execute earlier in the day,
+which materially changes results — run it to compare.
 
 ## Run
 
