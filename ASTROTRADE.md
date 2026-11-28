@@ -214,9 +214,35 @@ astro_trade/
   indicators.py   traditional TA indicators (SMA, EMA, RSI, Fibonacci levels)
   strategies.py   all strategies: astrology concepts, TA strategies, astrology+indicator hybrids
   engine.py       backtest engine and performance metrics
-  data.py         CSV loader + synthetic price series (multi-timeframe)
+  data.py         CSV loader + synthetic price series (multi-timeframe) + live dataset registry
+  live.py         live data sources: Binance public klines + Nitya Panchangam daily panchang (no API keys)
   app.py          FastAPI dashboard (self-contained HTML/JS)
 run_astro_trade.py  entry point (port 8100, override with ASTRO_PORT)
 backtest_tf.py      multi-timeframe BTC/USD backtest CLI
 backtest_drop.py    backtest all strategies on a modelled decline (e.g. 82k -> 59k)
+backtest_crashes.py backtest all strategies across 9 major BTC/USDT drop periods
 ```
+
+## Live data sources (no CSV, no API keys)
+
+The dashboard now supports **live data** so you never have to upload a
+CSV:
+
+- **Prices — Binance public market data** (`data-api.binance.vision`):
+  real BTC/USDT and ETH/USDT OHLCV klines at 1d/4h/1h, no account or
+  API key required. Pick "BTC/USDT live (Binance, no key)" or
+  "ETH/USDT live (Binance, no key)" in the dataset selector. If the
+  network is down, the backtest transparently falls back to the seeded
+  synthetic series so it never breaks.
+- **Daily Panchang — Nitya Panchangam** (`nityapanchangam.com`): free,
+  no signup, CC-BY (attribution required), 1000 requests/day. Provides
+  the daily Hindu calendar the Vedic strategies are built around -
+  **tithi, nakshatra (+pada), yoga, karana, vara, sunrise/sunset,
+  rahu kalam, yamagandam, abhijit muhurtam** and Sun/Moon
+  longitudes. The dashboard shows today's panchang (Mumbai) in a
+  dedicated panel; `astro_trade.fetch_panchang()` /
+  `astro_trade.panchang_summary()` are available in code.
+
+The built-in `ephemeris.py` still computes all planetary positions
+locally (PyEphem) for the strategies - the panchang API is an extra
+reference layer for daily predictions and muhurta timing.

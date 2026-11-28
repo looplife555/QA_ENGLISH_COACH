@@ -127,8 +127,18 @@ def load_csv(path: str) -> list[dict]:
 
 
 def get_dataset(key: str) -> list[dict]:
-    """Resolve a named demo dataset into price points."""
-    if key not in DATASETS:
-        raise KeyError(f"Unknown dataset {key!r}. Available: {list(DATASETS)}")
-    cfg = DATASETS[key]
-    return synthetic_series(cfg["start"], cfg["days"], cfg["start_price"], cfg["vol"], cfg["seed"])
+    """Resolve a named dataset into price points.
+
+    Supports the demo datasets plus live Binance sources (btc_live,
+    eth_live) - see astro_trade.live. Live fetches degrade to the
+    seeded synthetic series if the network is unavailable.
+    """
+    if key in DATASETS:
+        cfg = DATASETS[key]
+        return synthetic_series(cfg["start"], cfg["days"], cfg["start_price"], cfg["vol"], cfg["seed"])
+    # Live Binance sources (imported lazily to avoid a circular import).
+    if key in ("btc_live", "eth_live"):
+        from .live import fetch_live_series
+        symbol = "BTCUSDT" if key == "btc_live" else "ETHUSDT"
+        return fetch_live_series(symbol=symbol, tf="1d", days=365)
+    raise KeyError(f"Unknown dataset {key!r}. Available: {list(DATASETS)} + ['btc_live', 'eth_live']")
