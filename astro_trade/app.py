@@ -19,7 +19,8 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from .data import DATASETS, get_dataset, load_csv, synthetic_series, synthetic_series_tf, TIMEFRAMES
 from .engine import run_backtest, live_direction
 from .ephemeris import compute_day, next_events
-from .live import fetch_panchang, panchang_summary, live_dataset_choices, fetch_live_series
+from .live import (fetch_panchang, panchang_summary, live_dataset_choices,
+                   fetch_live_series, fetch_binance_klines)
 from .panchang import muhurta_timings
 from .strategies import default_strategies
 
@@ -134,27 +135,37 @@ def api_backtest(dataset: str = "btc", fee: float = 10.0):
 
 
 def _live_prices(dataset: str, tf: str, days: int) -> list[dict]:
-    """Resolve a dataset into price points at a given timeframe.
+    """Resolve a dataset into price points at a given timeframe, with
+    the series ending on *today*.
 
     Live Binance datasets (btc_live/eth_live) fetch real klines at the
-    requested timeframe; synthetic/demo datasets use the seeded series.
-    Falls back gracefully so the direction panel always has data.
+    requested timeframe; if the network is unreachable they fall back
+    to a seeded synthetic series that still ends today, so the live
+    direction always reflects the current date.
     """
-    symbol = None
+    # Start date so the generated series ends on today.
+    today = datetime.now(timezone.utc).date()
+    start = datetime(today.year, today.month, today.day) - timedelta(days=days)
+
     if dataset in ("btc_live", "eth_live"):
         symbol = "BTCUSDT" if dataset == "btc_live" else "ETHUSDT"
-        prices = fetch_live_series(symbol=symbol, tf=tf, days=days)
-        return prices
+        live = fetch_binance_klines(symbol=symbol, tf=tf, days=days)
+        if live:
+            return live
+        # Offline fallback: synthetic series ending today.
+        return synthetic_series_tf(tf, start=start, days=days,
+                                   start_price=90_000.0 if dataset == "btc_live"
+                                   else 3000.0, vol_annual=0.55, seed=11)
     if dataset in DATASETS:
         cfg = DATASETS[dataset]
-        return synthetic_series_tf(tf, days=days,
+        return synthetic_series_tf(tf, start=start, days=days,
                                    start_price=cfg["start_price"],
                                    vol_annual=cfg["vol"], seed=cfg["seed"])
     # Uploaded dataset at daily granularity - reuse as-is.
     if dataset in _uploads:
         return _uploads[dataset]
     # Unknown -> default to synthetic BTC so the panel still works.
-    return synthetic_series_tf(tf, days=days, start_price=90_000.0,
+    return synthetic_series_tf(tf, start=start, days=days, start_price=90_000.0,
                                vol_annual=0.55, seed=11)
 
 
