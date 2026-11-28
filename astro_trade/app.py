@@ -20,6 +20,7 @@ from .data import DATASETS, get_dataset, load_csv, synthetic_series, synthetic_s
 from .engine import run_backtest, live_direction
 from .ephemeris import compute_day, next_events
 from .live import fetch_panchang, panchang_summary, live_dataset_choices, fetch_live_series
+from .panchang import muhurta_timings
 from .strategies import default_strategies
 
 UPLOAD_DIR = Path(os.environ.get("ASTRO_UPLOAD_DIR", "data/uploads"))
@@ -186,6 +187,12 @@ def api_direction(dataset: str = "btc_live", tf: str = "1d",
     result["range"] = {"start": prices[0]["date"].date().isoformat(),
                        "end": prices[-1]["date"].date().isoformat()}
     result["bars"] = len(prices)
+    # Muhurta timing windows for the latest date (Mumbai).
+    try:
+        mt = muhurta_timings(prices[-1]["date"])
+        result["muhurta"] = mt.to_dict()
+    except Exception:
+        result["muhurta"] = None
     # Cross-check with the live panchang API (may be unreachable offline).
     live_pc = fetch_panchang(city="mumbai")
     result["live_panchang"] = panchang_summary(live_pc) if live_pc else None
@@ -645,6 +652,15 @@ function renderDirection(d) {
       <div><div class="k">Karana</div><div class="v">${pc.karana||"—"} ${pc.karana_favorable!==undefined?(pc.karana_favorable?"✓ trade-favourable":"✗ not favourable"):""}</div></div>
       <div><div class="k">Vara</div><div class="v">${pc.vara||"—"}</div></div>
     </div>` : "";
+  const mh = d.muhurta;
+  const mhRows = mh && mh.rahu_kalam ? `
+    <div class="pc-grid" style="margin-top:10px">
+      <div><div class="k">Sunrise</div><div class="v">${mh.sunrise||"—"}</div></div>
+      <div><div class="k">Sunset</div><div class="v">${mh.sunset||"—"}</div></div>
+      <div><div class="k">Abhijit ✓</div><div class="v pos">${mh.abhijit?mh.abhijit.start+"–"+mh.abhijit.end:"—"}</div></div>
+      <div><div class="k">Rahu Kalam ✗</div><div class="v neg">${mh.rahu_kalam?mh.rahu_kalam.start+"–"+mh.rahu_kalam.end:"—"}</div></div>
+      <div><div class="k">Yamaganda ✗</div><div class="v neg">${mh.yamagandam?mh.yamagandam.start+"–"+mh.yamagandam.end:"—"}</div></div>
+    </div>` : "";
   const liveNote = lp && lp.yoga ? `<div class="muted" style="margin-top:8px;font-size:12px">Live API cross-check: ${lp.tithi||"—"} · ${lp.yoga||"—"} · ${lp.karana||"—"}</div>` : "";
   body.innerHTML = `
     <div class="dir-hero">
@@ -660,7 +676,7 @@ function renderDirection(d) {
         <div class="dir-stat"><div class="n">${d.counts.hold}</div><div class="l">Hold</div></div>
       </div>
     </div>
-    ${pcRows}${liveNote}`;
+    ${pcRows}${mhRows}${liveNote}`;
   $("#liveSignals").innerHTML = d.signals.map(s => {
     const pc = s.action === "BUY" ? "buy" : s.action === "SELL" ? "sell" : "hold";
     return `<tr>
