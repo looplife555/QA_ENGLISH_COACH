@@ -32,6 +32,7 @@ from .ephemeris import (
     nakshatra_of,
 )
 from .indicators import ema, fib_levels, rsi, sma, swing_high_low
+from .panchang import PanchangDay, panchang_from_astro
 
 
 def _ma_cross(state: dict, history: list[float], fast_n: int, slow_n: int) -> str | None:
@@ -627,6 +628,244 @@ class AstroTrendRSIHybrid(HybridStrategy):
 
 
 # ---------------------------------------------------------------------------
+# Panchang-based strategies
+#
+# These strategies base their decisions directly on the daily Vedic
+# panchang - tithi, nakshatra, yoga and karana - computed locally from
+# the Sun/Moon longitudes (see astro_trade/panchang.py). They are the
+# strategies that make AstroTrade's "Vedic strategies" genuinely
+# panchang-driven rather than only displaying panchang on the dashboard.
+# ---------------------------------------------------------------------------
+class PanchangMuhurtaStrategy(Strategy):
+    """Trade only during auspicious muhurta - the classical Vedic rule
+    for beginning any activity, including commerce.
+
+    Entry (BUY) is allowed only when BOTH the day's **yoga** is
+    auspicious (not one of the nine inauspicious Nitya Yogas) AND the
+    **karana** is favourable for trade (Bava/Balava/Vanija/Chatushpada).
+    If either turns inauspicious the strategy goes flat (SELL) - the
+    muhurta is no longer suitable for a new venture. This is the
+    muhurta-shastra logic applied directly to position management.
+    """
+
+    name = "panchang_muhurta"
+    label = "Panchang Muhurta Gate"
+    description = "Enter only on auspicious yoga + trade karana; flatten when either turns inauspicious."
+
+    def on_day(self, day: AstroDay, price: float, history: list[float] | None = None) -> Signal:
+        pc = panchang_from_astro(day)
+        long = self.state.get("long", False)
+        self.state["panchang"] = pc
+
+        if long:
+            if not pc.yoga_auspicious:
+                self.state["long"] = False
+                return Signal(Action.SELL, 0.65,
+                              f"Yoga {pc.yoga} turned inauspicious - muhurta closed",
+                              self._detail(pc))
+            if pc.karana_inauspicious:
+                self.state["long"] = False
+                return Signal(Action.SELL, 0.65,
+                              f"Karana {pc.karana} inauspicious - exiting",
+                              self._detail(pc))
+            return Signal(Action.HOLD, 0.0,
+                          f"{pc.yoga}/{pc.karana} auspicious - holding",
+                          self._detail(pc))
+
+        if pc.yoga_auspicious and pc.karana_favorable:
+            self.state["long"] = True
+            return Signal(Action.BUY, 0.7,
+                          f"Auspicious muhurta: yoga {pc.yoga}, karana {pc.karana}",
+                          self._detail(pc))
+        # Inauspicious: stay flat with a reason.
+        why = []
+        if not pc.yoga_auspicious:
+            why.append(f"inauspicious yoga {pc.yoga}")
+        if not pc.karana_favorable:
+            why.append(f"karana {pc.karana} not trade-favourable")
+        return Signal(Action.HOLD, 0.0,
+                      "No entry - " + "; ".join(why), self._detail(pc))
+
+    @staticmethod
+    def _detail(pc: PanchangDay) -> dict:
+        return {"tithi": pc.tithi, "nakshatra": pc.nakshatra,
+                "yoga": pc.yoga, "karana": pc.karana,
+                "yoga_auspicious": pc.yoga_auspicious,
+                "karana_favorable": pc.karana_favorable}
+
+
+class PanchangTithiyaStrategy(Strategy):
+    """Trade on the tithi (lunar-day) phase.
+
+    The tithi is the Moon's elongation from the Sun in 12-degree steps.
+    Waxing **Shukla** tithis (growing light) are treated as a constructive
+    accumulation window (BUY); waning **Krishna** tithis (diminishing
+    light) are treated as a distribution window (SELL/flat). New Moon
+    (Amavasya) is an accumulation buy, Full Moon (Poornima) a distribution
+    sell - the classic lunar-phase rule, now driven by the actual tithi
+    rather than the raw moon-phase flag.
+    """
+
+    name = "panchang_tithiya"
+    label = "Panchang Tithi Phase"
+    description = "BUY on Shukla (waxing) tithis, SELL on Krishna (waning); Amavasya buy, Poornima sell."
+
+    def on_day(self, day: AstroDay, price: float, history: list[float] | None = None) -> Signal:
+        pc = panchang_from_astro(day)
+        long = self.state.get("long", False)
+        self.state["tithi"] = pc.tithi
+
+        if pc.is_new_moon:
+            self.state["long"] = True
+            return Signal(Action.BUY, 0.65,
+                          f"Amavasya ({pc.tithi}) - accumulation window",
+                          self._detail(pc))
+        if pc.is_full_moon:
+            self.state["long"] = False
+            return Signal(Action.SELL, 0.65,
+                          f"Poornima ({pc.tithi}) - distribution window",
+                          self._detail(pc))
+        if pc.tithi_phase == "Shukla":
+            self.state["long"] = True
+            return Signal(Action.BUY, 0.55,
+                          f"Shukla tithi {pc.tithi} - growing light, accumulate",
+                          self._detail(pc))
+        # Krishna (waning)
+        self.state["long"] = False
+        if long:
+            return Signal(Action.SELL, 0.55,
+                          f"Krishna tithi {pc.tithi} - waning light, distribute",
+                          self._detail(pc))
+        return Signal(Action.HOLD, 0.0,
+                      f"Krishna tithi {pc.tithi} - waning, stay flat",
+                      self._detail(pc))
+
+    @staticmethod
+    def _detail(pc: PanchangDay) -> dict:
+        return {"tithi": pc.tithi, "tithi_number": pc.tithi_number,
+                "tithi_phase": pc.tithi_phase, "nakshatra": pc.nakshatra}
+
+
+class PanchangNakshatraYogaStrategy(Strategy):
+    """Timing strategy that combines the Moon's **nakshatra** and the
+    day's **yoga** into a single timing verdict.
+
+    The Moon's nakshatra governs the *quality* of the day (blocked
+    mansions are risk-off, per the existing Vedic layer), and the yoga
+    governs whether the day is auspicious for a new venture. Entry is
+    allowed only when the nakshatra is not blocked AND the yoga is
+    auspicious. Exit fires when either condition fails. This layers the
+    panchang's yoga directly on top of the nakshatra gate.
+    """
+
+    name = "panchang_nakshatra_yoga"
+    label = "Panchang Nakshatra + Yoga"
+    description = "Enter on unblocked nakshatra + auspicious yoga; flatten when either fails."
+
+    def on_day(self, day: AstroDay, price: float, history: list[float] | None = None) -> Signal:
+        pc = panchang_from_astro(day)
+        nak, _ = nakshatra_of(day.longitudes["Moon"])
+        blocked = nak in BLOCKED_NAKSHATRAS
+        self.state["nakshatra"] = nak
+        self.state["yoga"] = pc.yoga
+        long = self.state.get("long", False)
+
+        if long:
+            if blocked:
+                self.state["long"] = False
+                return Signal(Action.SELL, 0.6,
+                              f"{nak} blocked nakshatra - exit", self._detail(pc, nak, blocked))
+            if not pc.yoga_auspicious:
+                self.state["long"] = False
+                return Signal(Action.SELL, 0.6,
+                              f"Yoga {pc.yoga} inauspicious - exit", self._detail(pc, nak, blocked))
+            return Signal(Action.HOLD, 0.0,
+                          f"{nak} clear, {pc.yoga} auspicious - holding",
+                          self._detail(pc, nak, blocked))
+
+        if not blocked and pc.yoga_auspicious:
+            self.state["long"] = True
+            return Signal(Action.BUY, 0.65,
+                          f"{nak} clear + {pc.yoga} auspicious - enter",
+                          self._detail(pc, nak, blocked))
+        why = []
+        if blocked:
+            why.append(f"blocked nakshatra {nak}")
+        if not pc.yoga_auspicious:
+            why.append(f"inauspicious yoga {pc.yoga}")
+        return Signal(Action.HOLD, 0.0,
+                      "No entry - " + "; ".join(why), self._detail(pc, nak, blocked))
+
+    @staticmethod
+    def _detail(pc: PanchangDay, nak: str, blocked: bool) -> dict:
+        return {"nakshatra": nak, "blocked": blocked,
+                "yoga": pc.yoga, "yoga_auspicious": pc.yoga_auspicious,
+                "tithi": pc.tithi, "karana": pc.karana}
+
+
+class PanchangKaranaTrendStrategy(Strategy):
+    """Trend strategy driven by the **karana** cycle.
+
+    The karana (half-tithi) repeats on an 11-day cycle. Moveable
+    karanas (Bava, Balava, Kaulava, Taitila, Gara, Vanija) are treated
+    as constructive; the fixed karanas (Shakuni, Chatushpada, Naga,
+    Kimstughna) and the inauspicious Vishti as cautionary. BUY while the
+    karana is constructive, SELL/flat when it turns inauspicious. This
+    is a pure panchang-timing trend overlay.
+    """
+
+    name = "panchang_karana"
+    label = "Panchang Karana Trend"
+    description = "BUY on constructive karanas, flatten on inauspicious karana."
+
+    CONSTRUCTIVE = frozenset({"Bava", "Balava", "Kaulava", "Taitila",
+                              "Gara", "Vanija", "Chatushpada"})
+
+    def on_day(self, day: AstroDay, price: float, history: list[float] | None = None) -> Signal:
+        pc = panchang_from_astro(day)
+        long = self.state.get("long", False)
+        constructive = pc.karana in self.CONSTRUCTIVE
+        self.state["karana"] = pc.karana
+
+        if long and not constructive:
+            self.state["long"] = False
+            return Signal(Action.SELL, 0.55,
+                          f"Karana {pc.karana} turned cautionary - flatten",
+                          self._detail(pc))
+        if not long and constructive:
+            self.state["long"] = True
+            return Signal(Action.BUY, 0.55,
+                          f"Karana {pc.karana} constructive - enter",
+                          self._detail(pc))
+        reason = f"{pc.karana} constructive - holding" if long \
+            else f"{pc.karana} cautionary - stay flat"
+        return Signal(Action.HOLD, 0.0, reason, self._detail(pc))
+
+    @staticmethod
+    def _detail(pc: PanchangDay) -> dict:
+        return {"karana": pc.karana, "karana_favorable": pc.karana_favorable,
+                "tithi": pc.tithi, "yoga": pc.yoga}
+
+
+class PanchangEMAHybrid(HybridStrategy):
+    """Panchang muhurta gate + EMA trend filter.
+
+    The panchang (auspicious yoga + trade karana) decides *whether* a
+    trade is permitted; the EMA crossover decides *direction*. Enter only
+    when the muhurta is open and the EMA trend is bullish; exit when the
+    muhurta closes or the EMA turns bearish. This is a panchang-driven
+    hybrid: the panchang is the leading gate, not a display overlay.
+    """
+
+    name = "hybrid_panchang_ema"
+    label = "Hybrid: Panchang + EMA"
+    description = "Panchang muhurta gate leads; EMA crossover confirms direction."
+
+    def __init__(self) -> None:
+        super().__init__(PanchangMuhurtaStrategy(), EmaCrossStrategy())
+
+
+# ---------------------------------------------------------------------------
 # 7. Astro-Trend + MA Cross  (port of Jesse AstroStrategyMA)
 # ---------------------------------------------------------------------------
 class AstroTrendMAStrategy(Strategy):
@@ -997,4 +1236,9 @@ def default_strategies() -> list[Strategy]:
         VedicEMAHybrid(),
         VedicSMAHybrid(),
         AstroTrendRSIHybrid(),
+        PanchangMuhurtaStrategy(),
+        PanchangTithiyaStrategy(),
+        PanchangNakshatraYogaStrategy(),
+        PanchangKaranaTrendStrategy(),
+        PanchangEMAHybrid(),
     ]
