@@ -16,10 +16,10 @@ from pathlib import Path
 from fastapi import FastAPI, File, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse
 
-from .data import DATASETS, get_dataset, load_csv, synthetic_series
-from .engine import run_backtest
+from .data import DATASETS, get_dataset, load_csv, synthetic_series, synthetic_series_tf, TIMEFRAMES
+from .engine import run_backtest, live_direction
 from .ephemeris import compute_day, next_events
-from .live import fetch_panchang, panchang_summary, live_dataset_choices
+from .live import fetch_panchang, panchang_summary, live_dataset_choices, fetch_live_series
 from .strategies import default_strategies
 
 UPLOAD_DIR = Path(os.environ.get("ASTRO_UPLOAD_DIR", "data/uploads"))
@@ -132,6 +132,66 @@ def api_backtest(dataset: str = "btc", fee: float = 10.0):
     }
 
 
+def _live_prices(dataset: str, tf: str, days: int) -> list[dict]:
+    """Resolve a dataset into price points at a given timeframe.
+
+    Live Binance datasets (btc_live/eth_live) fetch real klines at the
+    requested timeframe; synthetic/demo datasets use the seeded series.
+    Falls back gracefully so the direction panel always has data.
+    """
+    symbol = None
+    if dataset in ("btc_live", "eth_live"):
+        symbol = "BTCUSDT" if dataset == "btc_live" else "ETHUSDT"
+        prices = fetch_live_series(symbol=symbol, tf=tf, days=days)
+        return prices
+    if dataset in DATASETS:
+        cfg = DATASETS[dataset]
+        return synthetic_series_tf(tf, days=days,
+                                   start_price=cfg["start_price"],
+                                   vol_annual=cfg["vol"], seed=cfg["seed"])
+    # Uploaded dataset at daily granularity - reuse as-is.
+    if dataset in _uploads:
+        return _uploads[dataset]
+    # Unknown -> default to synthetic BTC so the panel still works.
+    return synthetic_series_tf(tf, days=days, start_price=90_000.0,
+                               vol_annual=0.55, seed=11)
+
+
+@app.get("/api/direction")
+def api_direction(dataset: str = "btc_live", tf: str = "1d",
+                  fee: float = 10.0, days: int = 120):
+    """Live consensus direction across all strategies.
+
+    Runs every strategy on the latest bar of the chosen dataset /
+    timeframe and combines their signals into one bullet direction
+    (BUY / SELL / HOLD) with a confidence score, the current price,
+    today's panchang, and the per-strategy breakdown for the live
+    session. Intended for daily / intraday direction on live or margin
+    positions - experimental, not financial advice.
+    """
+    if tf not in TIMEFRAMES:
+        return JSONResponse({"error": f"Unknown timeframe {tf!r}"}, status_code=400)
+    # Keep within Binance's 1000-kline cap while leaving enough history
+    # for the indicator strategies (MAs use ~60 bars).
+    cap = {"1d": 365, "4h": 180, "1h": 42}
+    eff_days = min(days, cap.get(tf, 120))
+    prices = _live_prices(dataset, tf, eff_days)
+    if not prices:
+        return JSONResponse({"error": "no price data available"}, status_code=503)
+
+    strategies = default_strategies()
+    result = live_direction(prices, strategies=strategies, fee_bps=fee)
+    result["dataset"] = dataset
+    result["timeframe"] = tf
+    result["range"] = {"start": prices[0]["date"].date().isoformat(),
+                       "end": prices[-1]["date"].date().isoformat()}
+    result["bars"] = len(prices)
+    # Cross-check with the live panchang API (may be unreachable offline).
+    live_pc = fetch_panchang(city="mumbai")
+    result["live_panchang"] = panchang_summary(live_pc) if live_pc else None
+    return result
+
+
 @app.get("/", response_class=HTMLResponse)
 def index():
     return HTMLResponse(HTML_PAGE)
@@ -195,6 +255,27 @@ HTML_PAGE = """<!doctype html>
   #sigList .s { padding:5px 4px; border-bottom:1px solid var(--line); }
   .muted { color:var(--mut); }
   .err { color:var(--red); }
+  .dir-hero { display:flex; align-items:center; gap:22px; flex-wrap:wrap; }
+  .dir-bullet { font-size:42px; font-weight:800; padding:14px 30px; border-radius:12px;
+                min-width:120px; text-align:center; letter-spacing:.04em; }
+  .dir-buy { background:#12361d; color:var(--green); border:1px solid #1f5130; }
+  .dir-sell { background:#3a1417; color:var(--red); border:1px solid #5a1f24; }
+  .dir-hold { background:#21262d; color:var(--mut); border:1px solid var(--line); }
+  .dir-meta { display:flex; flex-direction:column; gap:4px; }
+  .dir-meta .big { font-size:20px; font-weight:700; }
+  .dir-stats { display:flex; gap:18px; flex-wrap:wrap; margin-left:auto; }
+  .dir-stat { text-align:center; }
+  .dir-stat .n { font-size:20px; font-weight:700; }
+  .dir-stat .l { font-size:11px; color:var(--mut); text-transform:uppercase; letter-spacing:.04em; }
+  .pc-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(140px,1fr)); gap:8px 16px;
+             margin-top:14px; }
+  .pc-grid .k { font-size:11.5px; color:var(--mut); }
+  .pc-grid .v { font-weight:600; }
+  .pill-sm { display:inline-block; padding:1px 7px; border-radius:99px; font-size:11px; }
+  .pill-sm.buy { background:#12361d; color:var(--green); }
+  .pill-sm.sell { background:#3a1417; color:var(--red); }
+  .pill-sm.hold { background:#21262d; color:var(--mut); }
+  .reason { color:var(--mut); font-size:12.5px; }
 </style>
 </head>
 <body>
@@ -228,6 +309,23 @@ backtests on synthetic or user-supplied data.</div>
     </div>
   </div>
 
+  <div class="panel" id="dirPanel">
+    <div class="controls" style="justify-content:space-between">
+      <h2 style="margin:0">Live Direction <span class="muted" style="font-weight:400;text-transform:none;letter-spacing:0">· consensus of all strategies on the latest bar</span></h2>
+      <div class="controls">
+        <label class="ctl">TF
+          <select id="dirTf">
+            <option value="1d">Daily</option>
+            <option value="4h">4-hour</option>
+            <option value="1h">Hourly</option>
+          </select>
+        </label>
+        <button id="dirRefresh">Refresh direction</button>
+      </div>
+    </div>
+    <div id="dirBody" style="margin-top:14px" class="muted">Loading live direction…</div>
+  </div>
+
   <div class="grid2">
     <div class="panel">
       <h2>Chart</h2>
@@ -242,6 +340,26 @@ backtests on synthetic or user-supplied data.</div>
       <h2>Astro calendar</h2>
       <div class="cal" id="calendar"></div>
     </div>
+  </div>
+
+  <div class="panel">
+    <h2>Live session <span class="muted" style="font-weight:400;text-transform:none;letter-spacing:0">· what every strategy says right now (latest bar)</span></h2>
+    <canvas id="liveChart" width="1100" height="220"></canvas>
+    <div class="legend">
+      <span class="lg-buy">BUY signal</span><span class="lg-sell">SELL signal</span>
+      <span class="lg-new">price line</span>
+      <span id="liveCounts" class="muted"></span>
+    </div>
+  </div>
+
+  <div class="panel">
+    <h2>Live strategy signals <span class="muted" style="font-weight:400;text-transform:none;letter-spacing:0">· current action of each strategy</span></h2>
+    <table>
+      <thead><tr>
+        <th>Strategy</th><th>Action</th><th>Conf.</th><th>Reason</th>
+      </tr></thead>
+      <tbody id="liveSignals"></tbody>
+    </table>
   </div>
 
   <div class="panel">
@@ -293,6 +411,9 @@ async function init() {
     `<div class="ev"><span class="d">${e.date}</span> ${e.detail}</div>`).join("") ||
     `<div class="muted">No events in the next 60 days.</div>`;
   loadPanchang();
+  $("#dirTf").addEventListener("change", loadDirection);
+  $("#dirRefresh").addEventListener("click", loadDirection);
+  await loadDirection();
 }
 
 async function loadPanchang() {
@@ -488,6 +609,103 @@ function groupRetro(list) {
     else if (start) { out.push([start, it.d]); start = null; }
   }
   return out;
+}
+
+async function loadDirection() {
+  const body = $("#dirBody");
+  body.className = "muted";
+  body.textContent = "loading live direction…";
+  try {
+    const tf = $("#dirTf").value;
+    const ds = $("#dataset").value;
+    const r = await fetch(`/api/direction?dataset=${encodeURIComponent(ds)}&tf=${tf}&fee=${$("fee").value}`);
+    const d = await r.json();
+    if (d.error) throw new Error(d.error);
+    renderDirection(d);
+    drawLiveChart(d);
+  } catch (e) {
+    body.className = "err";
+    body.textContent = "Live direction unavailable: " + e.message;
+  }
+}
+
+function renderDirection(d) {
+  const body = $("#dirBody");
+  body.className = "";
+  const dir = d.direction;
+  const cls = dir === "BUY" ? "dir-buy" : dir === "SELL" ? "dir-sell" : "dir-hold";
+  const emoji = dir === "BUY" ? "🟢" : dir === "SELL" ? "🔴" : "⚪";
+  const pc = d.panchang || {};
+  const lp = d.live_panchang;
+  const pcRows = pc.date ? `
+    <div class="pc-grid">
+      <div><div class="k">Tithi</div><div class="v">${pc.tithi||"—"}</div></div>
+      <div><div class="k">Nakshatra</div><div class="v">${pc.nakshatra||"—"}${pc.nakshatra_pada?" (p"+pc.nakshatra_pada+")":""}</div></div>
+      <div><div class="k">Yoga</div><div class="v">${pc.yoga||"—"} ${pc.yoga_auspicious!==undefined?(pc.yoga_auspicious?"✓ auspicious":"✗ inauspicious"):""}</div></div>
+      <div><div class="k">Karana</div><div class="v">${pc.karana||"—"} ${pc.karana_favorable!==undefined?(pc.karana_favorable?"✓ trade-favourable":"✗ not favourable"):""}</div></div>
+      <div><div class="k">Vara</div><div class="v">${pc.vara||"—"}</div></div>
+    </div>` : "";
+  const liveNote = lp && lp.yoga ? `<div class="muted" style="margin-top:8px;font-size:12px">Live API cross-check: ${lp.tithi||"—"} · ${lp.yoga||"—"} · ${lp.karana||"—"}</div>` : "";
+  body.innerHTML = `
+    <div class="dir-hero">
+      <div class="dir-bullet ${cls}">${emoji} ${dir}</div>
+      <div class="dir-meta">
+        <div class="big">${dir} · confidence ${(d.confidence*100).toFixed(0)}%</div>
+        <div class="muted">${d.dataset} · ${d.timeframe} · ${d.date} · price ${Number(d.price).toLocaleString(undefined,{maximumFractionDigits:2})}</div>
+        <div class="muted">vote score ${d.score>0?"+":""}${d.score} (buy ${d.buy_score} / sell ${d.sell_score})</div>
+      </div>
+      <div class="dir-stats">
+        <div class="dir-stat"><div class="n pos">${d.counts.buy}</div><div class="l">Buy</div></div>
+        <div class="dir-stat"><div class="n neg">${d.counts.sell}</div><div class="l">Sell</div></div>
+        <div class="dir-stat"><div class="n">${d.counts.hold}</div><div class="l">Hold</div></div>
+      </div>
+    </div>
+    ${pcRows}${liveNote}`;
+  $("#liveSignals").innerHTML = d.signals.map(s => {
+    const pc = s.action === "BUY" ? "buy" : s.action === "SELL" ? "sell" : "hold";
+    return `<tr>
+      <td>${s.label}${s.intraday?' <span class="muted" style="font-size:11px">⚡</span>':''}</td>
+      <td><span class="pill-sm ${pc}">${s.action}</span></td>
+      <td>${s.confidence.toFixed(2)}</td>
+      <td class="reason">${s.reason||"—"}</td>
+    </tr>`;
+  }).join("");
+  $("#liveCounts").textContent = `${d.counts.buy} buy · ${d.counts.sell} sell · ${d.counts.hold} hold of ${d.strategies_total} strategies`;
+}
+
+function drawLiveChart(d) {
+  const cv = $("#liveChart"), ctx = cv.getContext("2d");
+  const W = cv.width, H = cv.height, PAD = {l:54, r:16, t:12, b:22};
+  ctx.clearRect(0, 0, W, H);
+  const sigs = (d.signals || []).filter(s => s.action === "BUY" || s.action === "SELL");
+  if (!sigs.length) {
+    ctx.fillStyle = "#8b949e"; ctx.font = "13px sans-serif";
+    ctx.fillText("No active BUY/SELL signals on the latest bar.", PAD.l, H/2);
+    return;
+  }
+  const n = sigs.length;
+  const x = i => PAD.l + (W - PAD.l - PAD.r) * ((i + 0.5) / n);
+  const top = PAD.t + 24;
+  const bot = H - PAD.b;
+  const mid = (top + bot) / 2;
+  ctx.strokeStyle = "#2d333b"; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(PAD.l, mid); ctx.lineTo(W - PAD.r, mid); ctx.stroke();
+  ctx.fillStyle = "#8b949e"; ctx.font = "11px sans-serif"; ctx.textAlign = "right";
+  ctx.fillText("BUY", PAD.l - 6, top - 6);
+  ctx.fillText("SELL", PAD.l - 6, bot + 12);
+  sigs.forEach((s, i) => {
+    const xx = x(i);
+    const buy = s.action === "BUY";
+    const yy = buy ? top + (bot - top) * 0.12 : bot - (bot - top) * 0.12;
+    ctx.fillStyle = buy ? "#3fb950" : "#f85149";
+    ctx.beginPath(); ctx.arc(xx, yy, 7, 0, 7); ctx.fill();
+    ctx.fillStyle = "#8b949e"; ctx.font = "10px sans-serif"; ctx.textAlign = "center";
+    const label = s.label.length > 16 ? s.label.slice(0, 15) + "…" : s.label;
+    ctx.fillText(label, xx, buy ? yy - 12 : yy + 18);
+  });
+  ctx.textAlign = "left";
+  ctx.fillStyle = "#8b949e"; ctx.font = "11px sans-serif";
+  ctx.fillText("Strategy signals on latest bar (" + d.date + " · " + d.timeframe + ")", PAD.l, H - 6);
 }
 
 init();

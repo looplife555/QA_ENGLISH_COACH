@@ -48,7 +48,12 @@ Buy & Hold reference: **-84.3%** (max drawdown ~84.3%).
 | 24 | Hybrid: Vedic + EMA | -70.1 | -17.8 | -37.7 | -73.0 | -32.2 | -48.8 |
 | 25 | Hybrid: Vedic + SMA | -71.5 | -43.9 | -49.5 | -74.2 | -54.1 | -65.7 |
 | 26 | Hybrid: Astro Trend + RSI | -62.2 | -61.8 | -68.9 | -67.3 | -71.3 | -74.7 |
-| 27 | **Combined (vote)** | **-54.3** | **-46.8** | **+4.9** | -55.0 | -52.4 | -28.8 |
+| 27 | Panchang Muhurta Gate | -34.2 | -35.7 | -49.2 | -37.9 | -44.8 | -59.7 |
+| 28 | Panchang Tithi Phase | -48.6 | -44.1 | -50.4 | -53.2 | -52.7 | -59.6 |
+| 29 | Panchang Nakshatra + Yoga | -66.7 | -53.4 | -45.4 | -68.1 | -62.0 | -66.4 |
+| 30 | Panchang Karana Trend | -64.8 | -57.9 | -73.7 | -66.7 | -67.2 | -76.2 |
+| 31 | Hybrid: Panchang + EMA | -37.9 | -30.6 | -49.6 | -41.3 | -41.5 | -59.0 |
+| 27 | **Combined (vote)** | **-47.5** | **-61.0** | **-54.4** | -56.1 | -68.3 | -64.6 |
 | — | **Buy & Hold** | **-84.3** | **-84.3** | **-84.3** | 84.3 | 84.3 | 84.3 |
 
 ## COVID-19 Black Thursday (2020-03-01 → 2020-03-13, 9,000 → 3,850, **-57.2%** over 12 days)
@@ -83,7 +88,12 @@ Buy & Hold reference: **-57.2%** (max drawdown ~57.2%).
 | 24 | Hybrid: Vedic + EMA | -42.4 | -39.0 | -31.6 | -42.3 | -39.4 | -31.9 |
 | 25 | Hybrid: Vedic + SMA | -42.4 | -31.9 | -31.7 | -42.3 | -31.9 | -32.1 |
 | 26 | Hybrid: Astro Trend + RSI | +0.0 | +0.0 | +0.0 | +0.0 | +0.0 | +0.0 |
-| 27 | **Combined (vote)** | **-15.8** | **-15.4** | **-12.1** | -15.7 | -15.3 | -12.1 |
+| 27 | Panchang Muhurta Gate | -25.1 | -23.8 | -23.1 | -25.0 | -23.7 | -23.0 |
+| 28 | Panchang Tithi Phase | -39.9 | -40.1 | -30.0 | -39.9 | -40.4 | -29.9 |
+| 29 | Panchang Nakshatra + Yoga | -38.2 | -26.1 | -35.1 | -38.1 | -26.6 | -35.4 |
+| 30 | Panchang Karana Trend | -27.9 | -30.1 | -41.1 | -27.9 | -30.6 | -41.4 |
+| 31 | Hybrid: Panchang + EMA | -25.1 | -23.8 | -23.1 | -25.0 | -23.7 | -23.0 |
+| 27 | **Combined (vote)** | **-27.4** | **-29.6** | **-34.0** | -27.4 | -29.9 | -34.4 |
 | — | **Buy & Hold** | **-57.2** | **-57.2** | **-57.2** | 57.2 | 57.2 | 57.2 |
 
 ## May 2021 China Crackdown (2021-04-14 → 2021-07-20, 64,800 → 29,300, **-54.8%** over 97 days)
@@ -118,7 +128,12 @@ Buy & Hold reference: **-54.8%** (max drawdown ~54.8%).
 | 24 | Hybrid: Vedic + EMA | -20.5 | -28.1 | -4.3 | -23.2 | -38.3 | -11.8 |
 | 25 | Hybrid: Vedic + SMA | -20.5 | -32.1 | -8.8 | -23.2 | -40.3 | -18.8 |
 | 26 | Hybrid: Astro Trend + RSI | -7.7 | -18.7 | -24.6 | -15.5 | -33.2 | -40.8 |
-| 27 | **Combined (vote)** | **-7.1** | **-1.2** | **-10.7** | -14.8 | -10.3 | -26.0 |
+| 27 | Panchang Muhurta Gate | -4.2 | -4.2 | +3.1 | -9.6 | -23.8 | -15.2 |
+| 28 | Panchang Tithi Phase | -21.1 | -14.6 | -24.7 | -26.4 | -24.2 | -40.9 |
+| 29 | Panchang Nakshatra + Yoga | -23.0 | -25.8 | -13.3 | -25.5 | -36.8 | -30.6 |
+| 30 | Panchang Karana Trend | -0.8 | -24.6 | -20.3 | -16.5 | -36.4 | -36.8 |
+| 31 | Hybrid: Panchang + EMA | -7.5 | -4.2 | +3.1 | -11.3 | -23.8 | -15.2 |
+| 27 | **Combined (vote)** | **-11.8** | **-15.9** | **-26.7** | -20.9 | -26.8 | -44.9 |
 | — | **Buy & Hold** | **-54.8** | **-54.8** | **-54.8** | 54.8 | 54.8 | 54.8 |
 
 ## 2022 Bear Market (2021-11-08 → 2022-11-22, 67,567 → 15,480, **-77.1%** over 379 days)
@@ -153,7 +168,12 @@ Buy & Hold reference: **-77.1%** (max drawdown ~77.1%).
 | 24 | Hybrid: Vedic + EMA | -49.5 | -21.5 | +4.7 | -60.3 | -39.1 | -23.0 |
 | 25 | Hybrid: Vedic + SMA | -45.6 | -5.0 | -36.1 | -59.2 | -32.8 | -45.2 |
 | 26 | Hybrid: Astro Trend + RSI | -34.9 | -27.6 | -48.5 | -47.6 | -49.7 | -66.2 |
-| 27 | **Combined (vote)** | **-37.5** | **-49.3** | **-32.8** | -41.8 | -55.4 | -52.7 |
+| 27 | Panchang Muhurta Gate | -23.5 | -26.5 | -15.2 | -36.0 | -52.0 | -37.4 |
+| 28 | Panchang Tithi Phase | -35.2 | -9.8 | -13.3 | -45.8 | -36.3 | -41.4 |
+| 29 | Panchang Nakshatra + Yoga | -13.7 | -33.9 | -38.0 | -40.9 | -57.0 | -54.9 |
+| 30 | Panchang Karana Trend | -58.8 | -29.7 | -11.4 | -64.5 | -56.1 | -56.7 |
+| 31 | Hybrid: Panchang + EMA | -26.4 | -23.9 | -10.1 | -36.0 | -50.3 | -33.1 |
+| 27 | **Combined (vote)** | **-40.0** | **-10.8** | **+5.3** | -46.1 | -35.7 | -35.4 |
 | — | **Buy & Hold** | **-77.1** | **-77.1** | **-77.1** | 77.1 | 77.1 | 77.1 |
 
 ## Terra/LUNA Collapse (2022-05-05 → 2022-05-13, 40,000 → 26,000, **-35.0%** over 8 days)
@@ -188,6 +208,11 @@ Buy & Hold reference: **-35.0%** (max drawdown ~35.0%).
 | 24 | Hybrid: Vedic + EMA | -28.8 | -16.0 | -5.3 | -28.8 | -16.0 | -7.6 |
 | 25 | Hybrid: Vedic + SMA | -28.8 | -33.2 | -5.7 | -28.8 | -33.2 | -7.3 |
 | 26 | Hybrid: Astro Trend + RSI | -27.0 | +0.0 | +0.0 | -27.0 | +0.0 | +0.0 |
+| 27 | Panchang Muhurta Gate | -0.1 | -3.0 | -4.9 | -0.1 | -3.0 | -6.1 |
+| 28 | Panchang Tithi Phase | -31.5 | -33.2 | -23.5 | -31.4 | -33.2 | -23.8 |
+| 29 | Panchang Nakshatra + Yoga | -12.9 | -16.2 | -7.5 | -12.9 | -16.2 | -9.2 |
+| 30 | Panchang Karana Trend | -18.6 | -19.4 | -8.5 | -18.6 | -20.1 | -12.2 |
+| 31 | Hybrid: Panchang + EMA | -0.1 | -3.0 | -4.9 | -0.1 | -3.0 | -6.1 |
 | 27 | **Combined (vote)** | **-31.5** | **-33.2** | **-23.5** | -31.4 | -33.2 | -23.8 |
 | — | **Buy & Hold** | **-35.0** | **-35.0** | **-35.0** | 35.0 | 35.0 | 35.0 |
 
@@ -223,7 +248,12 @@ Buy & Hold reference: **-26.3%** (max drawdown ~26.3%).
 | 24 | Hybrid: Vedic + EMA | -7.2 | +4.2 | -13.4 | -9.8 | -3.6 | -16.1 |
 | 25 | Hybrid: Vedic + SMA | -7.2 | +9.9 | -16.9 | -9.8 | -6.7 | -18.5 |
 | 26 | Hybrid: Astro Trend + RSI | +0.0 | +0.0 | +0.0 | +0.0 | +0.0 | +0.0 |
-| 27 | **Combined (vote)** | **-8.0** | **+5.5** | **-13.0** | -9.8 | -6.7 | -14.4 |
+| 27 | Panchang Muhurta Gate | -3.3 | +4.9 | -6.3 | -3.9 | -4.2 | -7.5 |
+| 28 | Panchang Tithi Phase | -8.4 | -7.4 | +11.4 | -8.3 | -10.7 | -4.2 |
+| 29 | Panchang Nakshatra + Yoga | -7.9 | -0.9 | -17.8 | -8.6 | -7.9 | -20.8 |
+| 30 | Panchang Karana Trend | -8.9 | +6.6 | -8.8 | -9.5 | -9.9 | -18.4 |
+| 31 | Hybrid: Panchang + EMA | -3.3 | +4.9 | -6.3 | -3.9 | -4.2 | -7.5 |
+| 27 | **Combined (vote)** | **-20.2** | **+1.5** | **-9.9** | -20.2 | -11.5 | -21.4 |
 | — | **Buy & Hold** | **-26.3** | **-26.3** | **-26.3** | 26.3 | 26.3 | 26.3 |
 
 ## Aug 2024 Yen-Carry Crash (2024-07-29 → 2024-08-05, 70,000 → 49,000, **-30.0%** over 7 days)
@@ -258,7 +288,12 @@ Buy & Hold reference: **-30.0%** (max drawdown ~30.0%).
 | 24 | Hybrid: Vedic + EMA | -12.5 | -18.8 | -6.7 | -12.5 | -19.1 | -9.2 |
 | 25 | Hybrid: Vedic + SMA | -12.5 | -18.8 | -6.9 | -12.5 | -19.1 | -9.3 |
 | 26 | Hybrid: Astro Trend + RSI | +0.0 | +0.0 | +0.0 | +0.0 | +0.0 | +0.0 |
-| 27 | **Combined (vote)** | **-2.1** | **-9.7** | **-10.4** | -2.1 | -9.7 | -10.4 |
+| 27 | Panchang Muhurta Gate | -4.5 | -9.8 | -8.5 | -4.5 | -10.0 | -8.7 |
+| 28 | Panchang Tithi Phase | -2.1 | -9.7 | -10.4 | -2.1 | -9.7 | -10.4 |
+| 29 | Panchang Nakshatra + Yoga | -11.4 | -15.4 | -13.0 | -11.4 | -16.4 | -13.7 |
+| 30 | Panchang Karana Trend | -15.8 | -22.3 | -10.9 | -15.8 | -22.3 | -15.4 |
+| 31 | Hybrid: Panchang + EMA | -4.5 | -9.8 | -8.5 | -4.5 | -10.0 | -8.7 |
+| 27 | **Combined (vote)** | **-16.4** | **-22.9** | **-18.0** | -16.3 | -22.8 | -18.2 |
 | — | **Buy & Hold** | **-30.0** | **-30.0** | **-30.0** | 30.0 | 30.0 | 30.0 |
 
 ## 2025-2026 Bear Market (2025-10-06 → 2026-11-28, 124,753 → 59,000, **-52.7%** over 418 days)
@@ -293,7 +328,12 @@ Buy & Hold reference: **-52.7%** (max drawdown ~52.7%).
 | 24 | Hybrid: Vedic + EMA | -28.1 | -22.2 | +48.7 | -45.2 | -44.6 | -27.0 |
 | 25 | Hybrid: Vedic + SMA | -32.2 | +27.2 | +34.6 | -49.6 | -31.6 | -32.4 |
 | 26 | Hybrid: Astro Trend + RSI | -19.4 | -4.9 | +8.4 | -51.4 | -36.5 | -53.0 |
-| 27 | **Combined (vote)** | **-25.7** | **-14.5** | **+34.3** | -40.1 | -43.8 | -31.9 |
+| 27 | Panchang Muhurta Gate | -2.5 | -0.1 | +57.2 | -27.9 | -24.3 | -19.6 |
+| 28 | Panchang Tithi Phase | -19.2 | -8.2 | +40.2 | -47.6 | -50.0 | -46.5 |
+| 29 | Panchang Nakshatra + Yoga | -33.6 | -20.3 | -6.5 | -44.6 | -41.4 | -41.2 |
+| 30 | Panchang Karana Trend | -15.4 | -11.3 | +82.1 | -49.3 | -38.3 | -37.8 |
+| 31 | Hybrid: Panchang + EMA | -4.8 | -0.3 | +45.5 | -27.9 | -22.9 | -19.6 |
+| 27 | **Combined (vote)** | **-15.7** | **-30.4** | **+25.0** | -39.8 | -54.6 | -37.6 |
 | — | **Buy & Hold** | **-52.7** | **-52.7** | **-52.7** | 52.7 | 52.7 | 52.7 |
 
 ## Recent 2-Month Drop (2026-09-29 → 2026-11-28, 82,000 → 59,000, **-28.0%** over 60 days)
@@ -328,7 +368,12 @@ Buy & Hold reference: **-28.0%** (max drawdown ~28.0%).
 | 24 | Hybrid: Vedic + EMA | -8.8 | -10.3 | +4.5 | -12.4 | -24.7 | -10.4 |
 | 25 | Hybrid: Vedic + SMA | -8.7 | -9.3 | -0.0 | -12.4 | -29.4 | -10.8 |
 | 26 | Hybrid: Astro Trend + RSI | -0.7 | -27.1 | -1.6 | -2.4 | -35.0 | -4.8 |
-| 27 | **Combined (vote)** | **-11.1** | **+9.4** | **-0.0** | -16.7 | -12.7 | -11.3 |
+| 27 | Panchang Muhurta Gate | -13.8 | +24.7 | -1.3 | -14.8 | -6.3 | -13.7 |
+| 28 | Panchang Tithi Phase | +0.9 | +0.1 | -20.4 | -10.6 | -22.4 | -27.8 |
+| 29 | Panchang Nakshatra + Yoga | -16.2 | +2.2 | -6.8 | -20.9 | -16.4 | -22.5 |
+| 30 | Panchang Karana Trend | -0.4 | +8.4 | -31.1 | -8.6 | -18.9 | -34.9 |
+| 31 | Hybrid: Panchang + EMA | -13.8 | +24.7 | -1.3 | -14.8 | -6.3 | -13.7 |
+| 27 | **Combined (vote)** | **-15.6** | **+3.8** | **-11.2** | -20.2 | -20.3 | -31.9 |
 | — | **Buy & Hold** | **-28.0** | **-28.0** | **-28.0** | 28.0 | 28.0 | 28.0 |
 
 ---
@@ -345,25 +390,30 @@ Average and best/worst return across the 9 drop periods at each timeframe. Strat
 | 4 | Fibonacci Retracement (TA) | +0.8 | -10.4 | -3.9 | 3/0/0 |
 | 5 | Eclipse Reversal | -16.9 | -7.0 | -0.5 | 0/0/1 |
 | 6 | Gann Planetary Levels | -10.3 | -7.0 | -8.1 | 0/0/0 |
-| 7 | EMA Cross (TA) | +4.7 | -19.8 | -12.6 | 4/0/0 |
-| 8 | Hybrid: Fibonacci + Moon Phase | -12.4 | -12.3 | -5.9 | 0/1/4 |
-| 9 | Moon-Phase Momentum | -12.2 | -11.9 | -6.7 | 1/1/3 |
-| 10 | Hybrid: Moontrader + EMA | -13.1 | -10.8 | -7.8 | 1/1/1 |
-| 11 | Moontrader Composite Score | -12.9 | -10.2 | -9.6 | 1/1/0 |
-| 12 | Hybrid: Lunar + EMA | -13.0 | -13.6 | -6.7 | 0/1/1 |
-| 13 | Hybrid: Lunar + SMA | -15.7 | -11.7 | -9.1 | 0/1/1 |
-| 14 | Hybrid: Astro Trend + EMA | -12.0 | -11.8 | -14.0 | 1/1/0 |
-| 15 | Hybrid: Lunar + RSI | -15.1 | -14.2 | -8.9 | 0/0/1 |
-| 16 | Lunar Cycle | -15.9 | -13.9 | -10.4 | 0/1/1 |
-| 17 | RSI Mean Reversion (TA) | -23.2 | -14.5 | -3.3 | 0/1/2 |
-| 18 | Sun Ingress Season | -20.7 | -8.3 | -12.2 | 0/0/0 |
-| 19 | Hybrid: Astro Trend + RSI | -16.9 | -15.6 | -15.0 | 0/0/1 |
-| 20 | Hybrid: Transit + EMA | -16.6 | -14.6 | -20.3 | 1/2/0 |
-| 21 | Transit Aspects | -16.4 | -14.5 | -21.8 | 1/2/0 |
-| 22 | Bradley Siderograph | -22.0 | -25.8 | -5.2 | 0/1/2 |
-| 23 | Hybrid: Vedic + EMA | -29.8 | -18.8 | -4.6 | 0/1/3 |
-| 24 | Mercury Retrograde Risk | -17.2 | -20.9 | -15.5 | 2/0/1 |
-| 25 | Hybrid: Vedic + SMA | -29.9 | -15.2 | -13.4 | 0/2/1 |
-| 26 | Vedic Nakshatra (Intraday) | -30.1 | -25.3 | -21.5 | 0/1/2 |
+| 7 | Panchang Muhurta Gate | -12.3 | -8.2 | -5.3 | 0/2/2 |
+| 8 | Hybrid: Panchang + EMA | -13.7 | -7.3 | -6.1 | 0/2/2 |
+| 9 | EMA Cross (TA) | +4.7 | -19.8 | -12.6 | 4/0/0 |
+| 10 | Hybrid: Fibonacci + Moon Phase | -12.4 | -12.3 | -5.9 | 0/1/4 |
+| 11 | Moon-Phase Momentum | -12.2 | -11.9 | -6.7 | 1/1/3 |
+| 12 | Hybrid: Moontrader + EMA | -13.1 | -10.8 | -7.8 | 1/1/1 |
+| 13 | Moontrader Composite Score | -12.9 | -10.2 | -9.6 | 1/1/0 |
+| 14 | Hybrid: Lunar + EMA | -13.0 | -13.6 | -6.7 | 0/1/1 |
+| 15 | Hybrid: Lunar + SMA | -15.7 | -11.7 | -9.1 | 0/1/1 |
+| 16 | Hybrid: Astro Trend + EMA | -12.0 | -11.8 | -14.0 | 1/1/0 |
+| 17 | Hybrid: Lunar + RSI | -15.1 | -14.2 | -8.9 | 0/0/1 |
+| 18 | Lunar Cycle | -15.9 | -13.9 | -10.4 | 0/1/1 |
+| 19 | RSI Mean Reversion (TA) | -23.2 | -14.5 | -3.3 | 0/1/2 |
+| 20 | Sun Ingress Season | -20.7 | -8.3 | -12.2 | 0/0/0 |
+| 21 | Hybrid: Astro Trend + RSI | -16.9 | -15.6 | -15.0 | 0/0/1 |
+| 22 | Hybrid: Transit + EMA | -16.6 | -14.6 | -20.3 | 1/2/0 |
+| 23 | Transit Aspects | -16.4 | -14.5 | -21.8 | 1/2/0 |
+| 24 | Bradley Siderograph | -22.0 | -25.8 | -5.2 | 0/1/2 |
+| 25 | Hybrid: Vedic + EMA | -29.8 | -18.8 | -4.6 | 0/1/3 |
+| 26 | Mercury Retrograde Risk | -17.2 | -20.9 | -15.5 | 2/0/1 |
+| 27 | Panchang Tithi Phase | -22.8 | -18.6 | -13.5 | 1/1/2 |
+| 28 | Panchang Karana Trend | -23.5 | -20.0 | -13.7 | 0/2/1 |
+| 29 | Hybrid: Vedic + SMA | -29.9 | -15.2 | -13.4 | 0/2/1 |
+| 30 | Panchang Nakshatra + Yoga | -24.8 | -21.1 | -20.4 | 0/1/0 |
+| 31 | Vedic Nakshatra (Intraday) | -30.1 | -25.3 | -21.5 | 0/1/2 |
 
 **Reading the table:** positive average = the strategy is net profitable across the declines; higher 'Positive in' counts = more crashes where it stayed green.
