@@ -533,6 +533,99 @@ class FibonacciPhaseHybrid(HybridStrategy):
         super().__init__(MoonPhaseMomentumStrategy(), FibonacciRetracementStrategy())
 
 
+class LunarEMAHybrid(HybridStrategy):
+    """Lunar cycle + EMA crossover: enter at New Moon only when the EMA
+    trend is not opposing; exit at Full Moon or on the EMA cross down."""
+
+    name = "hybrid_lunar_ema"
+    label = "Hybrid: Lunar + EMA"
+    description = "Entry: New Moon + EMA12/26 not bearish; exit: Full Moon or EMA bear cross."
+
+    def __init__(self) -> None:
+        super().__init__(LunarCycleStrategy(), EmaCrossStrategy())
+
+
+class LunarRSIHybrid(HybridStrategy):
+    """Lunar cycle + RSI mean reversion: enter at New Moon when RSI is
+    oversold or neutral (dip-buying the lunar turn); exit at Full Moon or
+    when RSI turns overbought."""
+
+    name = "hybrid_lunar_rsi"
+    label = "Hybrid: Lunar + RSI"
+    description = "Entry: New Moon + RSI not overbought; exit: Full Moon or RSI overbought."
+
+    def __init__(self) -> None:
+        super().__init__(LunarCycleStrategy(), RsiStrategy())
+
+
+class TransitEMAHybrid(HybridStrategy):
+    """Transit aspects + EMA crossover: enter on a bullish transit-aspect
+    day when the EMA trend is not opposing; exit on a bearish transit day
+    or the EMA cross down."""
+
+    name = "hybrid_transit_ema"
+    label = "Hybrid: Transit + EMA"
+    description = "Entry: transit bullish + EMA12/26 not bearish; exit on either flip."
+
+    def __init__(self) -> None:
+        super().__init__(TransitAspectStrategy(), EmaCrossStrategy())
+
+
+class MoontraderEMAHybrid(HybridStrategy):
+    """Moontrader composite score + EMA crossover: enter on a strong
+    composite score when the EMA trend is not opposing; exit when the
+    score weakens or the EMA turns down."""
+
+    name = "hybrid_moontrader_ema"
+    label = "Hybrid: Moontrader + EMA"
+    description = "Entry: composite score bullish + EMA not bearish; exit on either flip."
+
+    def __init__(self) -> None:
+        super().__init__(MoontraderScoreStrategy(), EmaCrossStrategy())
+
+
+class VedicEMAHybrid(HybridStrategy):
+    """Intraday Vedic nakshatra gate + EMA crossover: enter only when the
+    Moon's nakshatra allows trading AND the EMA trend is not opposing;
+    flatten instantly on a blocked nakshatra, EMA bear cross, or the
+    new/full-Moon volatility gate."""
+
+    name = "hybrid_vedic_ema"
+    label = "Hybrid: Vedic + EMA"
+    description = "Intraday: Vedic nakshatra gate + EMA12/26 trend filter."
+    intraday = True
+
+    def __init__(self) -> None:
+        super().__init__(VedicNakshatraIntradayStrategy(), EmaCrossStrategy())
+
+
+class VedicSMAHybrid(HybridStrategy):
+    """Intraday Vedic nakshatra gate + SMA crossover: enter only when the
+    nakshatra allows trading AND the SMA trend is not opposing; flatten on
+    a blocked nakshatra, SMA bear cross, or volatility gate."""
+
+    name = "hybrid_vedic_sma"
+    label = "Hybrid: Vedic + SMA"
+    description = "Intraday: Vedic nakshatra gate + SMA20/60 trend filter."
+    intraday = True
+
+    def __init__(self) -> None:
+        super().__init__(VedicNakshatraIntradayStrategy(), SmaCrossStrategy())
+
+
+class AstroTrendRSIHybrid(HybridStrategy):
+    """Astro trend + RSI mean reversion: enter on a bullish astro trend
+    window when RSI is not overbought; exit when the trend window turns
+    bearish or RSI turns overbought."""
+
+    name = "hybrid_astro_rsi"
+    label = "Hybrid: Astro Trend + RSI"
+    description = "Entry: astro trend bullish + RSI not overbought; exit on either flip."
+
+    def __init__(self) -> None:
+        super().__init__(AstroTrendOnlyStrategy(), RsiStrategy())
+
+
 # ---------------------------------------------------------------------------
 # 7. Astro-Trend + MA Cross  (port of Jesse AstroStrategyMA)
 # ---------------------------------------------------------------------------
@@ -897,4 +990,11 @@ def default_strategies() -> list[Strategy]:
         AstroTrendEMAHybrid(),
         LunarSMAHybrid(),
         FibonacciPhaseHybrid(),
+        LunarEMAHybrid(),
+        LunarRSIHybrid(),
+        TransitEMAHybrid(),
+        MoontraderEMAHybrid(),
+        VedicEMAHybrid(),
+        VedicSMAHybrid(),
+        AstroTrendRSIHybrid(),
     ]
