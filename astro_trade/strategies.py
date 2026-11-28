@@ -31,6 +31,26 @@ from .ephemeris import (
     in_cardinal_window,
     nakshatra_of,
 )
+from .indicators import ema, fib_levels, rsi, sma, swing_high_low
+
+
+def _ma_cross(state: dict, history: list[float], fast_n: int, slow_n: int) -> str | None:
+    """'above'/'below' if the fast/slow SMA pair crossed on the latest bar."""
+    if len(history) < slow_n + 1:
+        return None
+    fast_now = sma(history, fast_n)
+    slow_now = sma(history, slow_n)
+    prev = state.get("ma_prev")
+    if prev is None:
+        state["ma_prev"] = (fast_now, slow_now)
+        return None
+    fast_prev, slow_prev = prev
+    state["ma_prev"] = (fast_now, slow_now)
+    if fast_prev <= slow_prev and fast_now > slow_now:
+        return "above"
+    if fast_prev >= slow_prev and fast_now < slow_now:
+        return "below"
+    return None
 
 
 class Action(Enum):
@@ -260,6 +280,260 @@ class EclipseReversalStrategy(Strategy):
 
 
 # ---------------------------------------------------------------------------
+# Traditional indicator strategies (no astrology)
+# ---------------------------------------------------------------------------
+class SmaCrossStrategy(Strategy):
+    """Classic SMA crossover trend following: long when the fast SMA
+    crosses above the slow SMA, out on the opposite cross."""
+
+    name = "sma_cross"
+    label = "SMA Cross (TA)"
+    description = "Trend following: long on fast SMA crossing above slow SMA."
+
+    FAST, SLOW = 20, 60
+
+    def on_day(self, day: AstroDay, price: float, history: list[float] | None = None) -> Signal:
+        cross = _ma_cross(self.state, history or [], self.FAST, self.SLOW)
+        position = self.state.get("long", False)
+        if not position and cross == "above":
+            self.state["long"] = True
+            return Signal(Action.BUY, 0.65, f"SMA{self.FAST} crossed above SMA{self.SLOW}")
+        if position and cross == "below":
+            self.state["long"] = False
+            return Signal(Action.SELL, 0.65, f"SMA{self.FAST} crossed below SMA{self.SLOW}")
+        return Signal(Action.HOLD, 0.0, "No SMA crossover")
+
+
+class EmaCrossStrategy(Strategy):
+    """EMA crossover trend following (12/26) - the classic MACD-family
+    trend signal, without the MACD histogram."""
+
+    name = "ema_cross"
+    label = "EMA Cross (TA)"
+    description = "Trend following: long on EMA12 crossing above EMA26."
+
+    FAST, SLOW = 12, 26
+
+    def on_day(self, day: AstroDay, price: float, history: list[float] | None = None) -> Signal:
+        history = history or []
+        prev = self.state.get("ema_prev")
+        fast_now, slow_now = ema(history, self.FAST), ema(history, self.SLOW)
+        if fast_now is None or slow_now is None:
+            return Signal(Action.HOLD, 0.0, "Building EMA warmup")
+        cross = None
+        if prev is not None:
+            fp, sp = prev
+            if fp <= sp and fast_now > slow_now:
+                cross = "above"
+            elif fp >= sp and fast_now < slow_now:
+                cross = "below"
+        self.state["ema_prev"] = (fast_now, slow_now)
+        position = self.state.get("long", False)
+        if not position and cross == "above":
+            self.state["long"] = True
+            return Signal(Action.BUY, 0.65, f"EMA{self.FAST} crossed above EMA{self.SLOW}")
+        if position and cross == "below":
+            self.state["long"] = False
+            return Signal(Action.SELL, 0.65, f"EMA{self.FAST} crossed below EMA{self.SLOW}")
+        return Signal(Action.HOLD, 0.0, "No EMA crossover")
+
+
+class RsiStrategy(Strategy):
+    """RSI mean reversion: long on oversold (<30), out on overbought (>70)."""
+
+    name = "rsi"
+    label = "RSI Mean Reversion (TA)"
+    description = "Long when RSI < 30 (oversold), out when RSI > 70 (overbought)."
+
+    PERIOD, OB, OS = 14, 70.0, 30.0
+
+    def on_day(self, day: AstroDay, price: float, history: list[float] | None = None) -> Signal:
+        value = rsi(history or [], self.PERIOD)
+        position = self.state.get("long", False)
+        self.state["rsi"] = value
+        if value is None:
+            return Signal(Action.HOLD, 0.0, "Building RSI warmup")
+        if not position and value < self.OS:
+            self.state["long"] = True
+            return Signal(Action.BUY, 0.6, f"RSI {value:.0f} oversold - mean reversion long")
+        if position and value > self.OB:
+            self.state["long"] = False
+            return Signal(Action.SELL, 0.6, f"RSI {value:.0f} overbought - exit")
+        return Signal(Action.HOLD, 0.0, f"RSI {value:.0f} in neutral band")
+
+
+class FibonacciRetracementStrategy(Strategy):
+    """Fibonacci retracement trading: in an uptrend, buy the pullback into
+    the 38.2-61.8% retracement band of the recent swing, sell at the
+    prior swing high (0%) or when the trend breaks below 61.8%."""
+
+    name = "fibonacci"
+    label = "Fibonacci Retracement (TA)"
+    description = "Buy pullbacks to 38-62% retracement in uptrends; sell at prior high."
+
+    LOOKBACK = 60
+
+    def on_day(self, day: AstroDay, price: float, history: list[float] | None = None) -> Signal:
+        history = history or []
+        if len(history) < self.LOOKBACK + 1:
+            return Signal(Action.HOLD, 0.0, "Building swing window")
+        swing_high, swing_low = swing_high_low(history, self.LOOKBACK)
+        levels = fib_levels(swing_high, swing_low)
+        mid = levels[0.5]
+        uptrend = price > mid
+        retrace_band_lo, retrace_band_hi = levels[0.618], levels[0.382]
+        position = self.state.get("long", False)
+        self.state["levels"] = {f"{r:.3f}": round(v, 2) for r, v in levels.items()}
+
+        if not position and uptrend and retrace_band_lo <= price <= retrace_band_hi:
+            self.state["long"] = True
+            return Signal(Action.BUY, 0.6,
+                          f"Pullback into Fib band (38-62%) in uptrend; "
+                          f"levels {self.state['levels']}")
+        if position and (price >= levels[0.0] or not uptrend and price < retrace_band_lo):
+            self.state["long"] = False
+            why = "reached swing high (0%)" if price >= levels[0.0] else "trend broke below 61.8%"
+            return Signal(Action.SELL, 0.6, f"Fib exit: {why}")
+        return Signal(Action.HOLD, 0.0, f"Fib: uptrend={uptrend}, price vs band")
+
+
+# ---------------------------------------------------------------------------
+# Hybrid strategies - astrology + indicators combined for entries AND exits
+# ---------------------------------------------------------------------------
+class HybridStrategy(Strategy):
+    """Combines an astrology strategy with an indicator strategy.
+
+    - Entry: the astrology signal leads and the indicator gates it. With
+      entry_mode="astro_lead" (default), a BUY fires when the astro strategy
+      signals BUY and the indicator is not signalling SELL - the trade
+      needs astrological confirmation and technical non-opposition. With
+      entry_mode="both", the indicator must also signal BUY (strict).
+    - Exit: fires SELL when EITHER sub-strategy signals SELL (either
+      source of weakness ends the trade).
+    """
+
+    name = "hybrid"
+    label = "Hybrid"
+    description = "Astrology-led entry with indicator gate; exit when either flips."
+
+    def __init__(self, astro: Strategy, indicator: Strategy,
+                 entry_mode: str = "astro_lead") -> None:
+        super().__init__()
+        if entry_mode not in ("astro_lead", "both"):
+            raise ValueError(f"Unknown entry_mode {entry_mode!r}")
+        self.astro = astro
+        self.indicator = indicator
+        self.entry_mode = entry_mode
+
+    def reset(self) -> None:
+        super().reset()
+        self.astro.reset()
+        self.indicator.reset()
+
+    def on_day(self, day: AstroDay, price: float, history: list[float] | None = None) -> Signal:
+        a = self.astro.on_day(day, price, history)
+        t = self.indicator.on_day(day, price, history)
+        position = self.state.get("long", False)
+        a_buy, a_sell = a.action == Action.BUY, a.action == Action.SELL
+        t_buy, t_sell = t.action == Action.BUY, t.action == Action.SELL
+        detail = {"astro": a.reason, "indicator": t.reason}
+
+        if position:
+            if a_sell or t_sell:
+                self.state["long"] = False
+                who = "astrology" if a_sell else "indicator"
+                conf = max(a.confidence if a_sell else 0.0,
+                           t.confidence if t_sell else 0.0)
+                return Signal(Action.SELL, conf, f"Hybrid exit - {who} signalled SELL", detail)
+            return Signal(Action.HOLD, 0.0, "Hybrid: holding, both sources neutral", detail)
+
+        if a_buy and t_buy:
+            self.state["long"] = True
+            return Signal(Action.BUY, min(a.confidence, t.confidence),
+                          "Hybrid entry - astrology and indicator both BUY", detail)
+        if self.entry_mode == "astro_lead" and a_buy and not t_sell:
+            self.state["long"] = True
+            return Signal(Action.BUY, round(a.confidence * 0.8, 2),
+                          "Hybrid entry - astro BUY with indicator not opposed", detail)
+        if a_sell and t_sell:
+            return Signal(Action.SELL, max(a.confidence, t.confidence),
+                          "Hybrid: both sources SELL - stay flat", detail)
+        return Signal(Action.HOLD, 0.0, "Hybrid: waiting for astrology+indicator agreement", detail)
+
+
+class AstroTrendOnlyStrategy(Strategy):
+    """Astrology-only trend signal (no price indicator): BUY while the
+    rolling fast-planet aspect window is bullish, SELL while bearish."""
+
+    name = "astro_trend_only"
+    label = "Astro Trend (astro only)"
+    description = "Rolling fast-planet aspect trend: bullish window = BUY, bearish = SELL."
+
+    WINDOW = 2
+
+    def on_day(self, day: AstroDay, price: float, history: list[float] | None = None) -> Signal:
+        self.state.setdefault("trend", []).append(self._day_trend(day))
+        self.state["trend"] = self.state["trend"][-self.WINDOW:]
+        window = self.state["trend"]
+        if len(window) == self.WINDOW and all(t == 1 for t in window):
+            return Signal(Action.BUY, 0.6, "Astro trend window bullish")
+        if len(window) == self.WINDOW and all(t == -1 for t in window):
+            return Signal(Action.SELL, 0.6, "Astro trend window bearish")
+        return Signal(Action.HOLD, 0.0, "Astro trend window mixed")
+
+    @staticmethod
+    def _day_trend(day: AstroDay) -> int:
+        bull = bear = 0
+        for planet in ("Moon", "Mercury", "Venus"):
+            for target in ("Sun", "Jupiter"):
+                kind = aspect_between(day.longitudes[planet], day.longitudes[target], orb=6)
+                if kind in ("trine", "sextile"):
+                    bull += 1
+                elif kind in ("square", "opposition"):
+                    bear += 1
+        return 1 if bull > bear else (-1 if bear > bull else 0)
+
+
+class AstroTrendEMAHybrid(HybridStrategy):
+    """Astrology trend + EMA crossover: enter when the astro trend window
+    is bullish AND the EMA12 crosses above EMA26; exit when either turns
+    bearish."""
+
+    name = "hybrid_astro_ema"
+    label = "Hybrid: Astro Trend + EMA"
+    description = "Entry: astro trend bullish + EMA12/26 bull cross; exit on either flip."
+
+    def __init__(self) -> None:
+        super().__init__(AstroTrendOnlyStrategy(), EmaCrossStrategy())
+
+
+class LunarSMAHybrid(HybridStrategy):
+    """Lunar cycle + SMA crossover: enter at New Moon only when the SMA
+    trend is confirming (fast above slow); exit at Full Moon or on the
+    SMA cross down."""
+
+    name = "hybrid_lunar_sma"
+    label = "Hybrid: Lunar + SMA"
+    description = "Entry: New Moon + SMA bull cross; exit: Full Moon or SMA bear cross."
+
+    def __init__(self) -> None:
+        super().__init__(LunarCycleStrategy(), SmaCrossStrategy())
+
+
+class FibonacciPhaseHybrid(HybridStrategy):
+    """Fibonacci retracement + Moon-phase momentum: enter a Fib pullback
+    only during the waxing growth arc; exit on the Fib target or when the
+    Moon phase turns unfavourable."""
+
+    name = "hybrid_fib_phase"
+    label = "Hybrid: Fibonacci + Moon Phase"
+    description = "Entry: Fib pullback during waxing arc; exit on Fib target or phase flip."
+
+    def __init__(self) -> None:
+        super().__init__(MoonPhaseMomentumStrategy(), FibonacciRetracementStrategy())
+
+
+# ---------------------------------------------------------------------------
 # 7. Astro-Trend + MA Cross  (port of Jesse AstroStrategyMA)
 # ---------------------------------------------------------------------------
 class AstroTrendMAStrategy(Strategy):
@@ -326,22 +600,7 @@ class AstroTrendMAStrategy(Strategy):
 
     def _ma_cross(self, history: list[float]) -> str | None:
         """'above'/'below' if the fast/slow SMA pair crossed today."""
-        fast_n, slow_n = self.SLOW_MA // self.FAST_DIV, self.SLOW_MA
-        if len(history) < slow_n + 1:
-            return None
-        fast_now = sum(history[-fast_n:]) / fast_n
-        slow_now = sum(history[-slow_n:]) / slow_n
-        prev = self.state.get("ma_prev")
-        if prev is None:
-            self.state["ma_prev"] = (fast_now, slow_now)
-            return None
-        fast_prev, slow_prev = prev
-        self.state["ma_prev"] = (fast_now, slow_now)
-        if fast_prev <= slow_prev and fast_now > slow_now:
-            return "above"
-        if fast_prev >= slow_prev and fast_now < slow_now:
-            return "below"
-        return None
+        return _ma_cross(self.state, history, self.SLOW_MA // self.FAST_DIV, self.SLOW_MA)
 
 
 # ---------------------------------------------------------------------------
@@ -616,7 +875,8 @@ class SunIngressSeasonStrategy(Strategy):
 
 
 def default_strategies() -> list[Strategy]:
-    """The full strategy lineup: 6 original concepts + 6 ports."""
+    """The full strategy lineup: astrology concepts, traditional TA
+    strategies, and astrology+indicator hybrids."""
     return [
         LunarCycleStrategy(),
         MoonPhaseMomentumStrategy(),
@@ -630,4 +890,11 @@ def default_strategies() -> list[Strategy]:
         GannPlanetaryLevelStrategy(),
         VedicNakshatraIntradayStrategy(),
         SunIngressSeasonStrategy(),
+        SmaCrossStrategy(),
+        EmaCrossStrategy(),
+        RsiStrategy(),
+        FibonacciRetracementStrategy(),
+        AstroTrendEMAHybrid(),
+        LunarSMAHybrid(),
+        FibonacciPhaseHybrid(),
     ]
