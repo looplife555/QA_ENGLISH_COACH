@@ -207,6 +207,35 @@ class AstroDay:
         return None
 
 
+def compute_moon_day(dt: datetime) -> AstroDay:
+    """Minimal AstroDay snapshot with Moon + Sun data only.
+
+    For intraday strategies that only need lunar data (nakshatra, phase,
+    eclipse gate) at each bar - much cheaper than a full ephemeris pass.
+    """
+    sun_lon, _ = _to_ecliptic_lon(ephem.Sun, dt)
+    moon_lon, moon_lat = _to_ecliptic_lon(ephem.Moon, dt)
+    elong = (moon_lon - sun_lon + 180.0) % 360.0 - 180.0
+    e = (elong + 360.0) % 360.0
+    is_new = e < 6.5 or e >= 353.5
+    is_full = 173.5 <= e < 186.5
+    is_eclipse = (is_new or is_full) and abs(moon_lat) < 1.2
+    return AstroDay(
+        date=dt.replace(tzinfo=timezone.utc),
+        longitudes={"Sun": sun_lon, "Moon": moon_lon},
+        moon_elongation=elong,
+        moon_phase=moon_phase_name(elong),
+        moon_illumination=(1.0 - math.cos(math.radians(elong))) / 2.0,
+        retrogrades={},
+        aspects=[],
+        declinations={},
+        is_new_moon=is_new,
+        is_full_moon=is_full,
+        is_eclipse=is_eclipse,
+        moon_latitude=moon_lat,
+    )
+
+
 def compute_day(dt: datetime) -> AstroDay:
     """Build the full AstroDay snapshot for one day (computed at 00:00 UTC)."""
     lons = planet_longitudes(dt)

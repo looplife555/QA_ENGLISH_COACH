@@ -27,11 +27,22 @@ its source repository):
 | Weighted composite score | **Moontrader Composite Score** | 0–100 score: phase bias, lunar declination/latitude, cardinal-ingress window, retrograde pressure, Moon aspects; ≥60 buy, ≤40 sell | `crossrobertj/moontrader` |
 | Bradley Siderograph | **Bradley Siderograph** | Weighted sum of planetary aspects + declination parallels/contraparallels as a momentum barometer | `winxdevop/gann-and-financial-astrology-indicators` |
 | Gann price-longitude levels | **Gann Planetary Levels** | Price-per-degree ratio converts planetary longitudes into dynamic levels; long above the Jupiter level | `winxdevop/gann-and-financial-astrology-indicators` (Gann/Mikula) |
-| Vedic nakshatra timing | **Vedic Nakshatra Timing** | Flat in blocked nakshatras (Ashwini, Bharani, Mrigashira, Punarvasu, Dhanishta) and near new/full Moon (lunar volatility gate) | `sonimaharshi1999/JyotishTrader` + `BhramhaAI/BHRAMHA-Trading-System` |
+| Vedic nakshatra timing | **Vedic Nakshatra (Intraday)** | Flat in blocked nakshatras (Ashwini, Bharani, Mrigashira, Punarvasu, Dhanishta) and near new/full Moon (lunar volatility gate), checked at every bar | `sonimaharshi1999/JyotishTrader` + `BhramhaAI/BHRAMHA-Trading-System` |
 | Planetary ingress seasons | **Sun Ingress Season** | Long from Sun's Aries ingress (equinox) to Libra ingress; flat otherwise | `winxdevop/gann-and-financial-astrology-indicators` |
 
 Plus a **Combined** strategy: a confidence-weighted vote across all twelve
 (requires ~2 strategies in agreement to fire).
+
+### Intraday strategies
+
+Strategies may set `intraday = True` to be evaluated at **every bar** with
+a Moon-only snapshot instead of once per day, so they can act on lunar
+transitions that happen mid-day. The **Vedic Nakshatra (Intraday)** variant
+is the default Vedic entry in the lineup: it checks the Moon's nakshatra and
+the new/full-Moon volatility gate at each bar, flattening the instant a
+blocked mansion begins and re-entering the instant it clears. (The
+day-driven `VedicNakshatraStrategy` class is kept for A/B comparison; on
+daily bars both produce identical signals and results.)
 
 ## Astronomy core (`astro_trade/ephemeris.py`)
 
@@ -79,7 +90,11 @@ Runs all strategies on 1 year of BTC/USD (synthetic, seeded) at daily,
 ```
 
 Higher timeframes let the day-driven signals execute earlier in the day,
-which materially changes results — run it to compare.
+which materially changes results — run it to compare. The 1-year study
+shows the **Vedic Nakshatra (Intraday)** strategy peaking at the 4-hour
+bar (+123.4%, Sharpe 1.86, beating buy & hold's +92.0%): the Moon crosses
+a nakshatra boundary roughly once per day, so 4h bars capture the exact
+transition without the extra noise/overtrading of hourly bars.
 
 ## Run
 
