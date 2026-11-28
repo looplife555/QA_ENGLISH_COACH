@@ -56,6 +56,51 @@ def synthetic_series(
     return points
 
 
+# Supported bar timeframes for multi-timeframe backtests.
+TIMEFRAMES = {
+    "1d": {"label": "Daily", "hours": [0]},
+    "4h": {"label": "4-hour", "hours": [0, 4, 8, 12, 16, 20]},
+    "1h": {"label": "Hourly", "hours": list(range(24))},
+}
+
+
+def synthetic_series_tf(
+    timeframe: str = "1d",
+    start: datetime = datetime(2025, 11, 28),
+    days: int = 365,
+    start_price: float = 90_000.0,
+    vol_annual: float = 0.55,
+    seed: int = 11,
+) -> list[dict]:
+    """Seeded synthetic BTC/USD price series at any supported timeframe.
+
+    Higher timeframes use the same day-level regime cycles as the daily
+    generator, with per-bar volatility scaled by the bar length and a mild
+    intraday volatility pattern (busier trading hours). Deterministic via
+    seed, so backtests are reproducible.
+    """
+    if timeframe not in TIMEFRAMES:
+        raise KeyError(f"Unknown timeframe {timeframe!r}. Available: {list(TIMEFRAMES)}")
+    hours = TIMEFRAMES[timeframe]["hours"]
+    bars_per_year = len(hours) * 365
+    per_bar_vol = vol_annual / math.sqrt(bars_per_year)
+    rng = random.Random(seed)
+
+    price = start_price
+    points: list[dict] = []
+    for i in range(days):
+        # Day-level regime drift (same cycle structure as the daily series).
+        day_drift = 0.00035 * math.sin(i * 0.011) + 0.0002 * math.cos(i * 0.0021 * 20)
+        day0 = start + timedelta(days=i)
+        for h in hours:
+            # Mild intraday volatility pattern, peaking mid-afternoon UTC.
+            vol_mult = 1.0 + 0.3 * math.sin(2.0 * math.pi * (h - 8) / 24.0)
+            shock = rng.gauss(0.0, per_bar_vol * vol_mult)
+            price *= math.exp(day_drift / len(hours) + shock)
+            points.append({"date": day0 + timedelta(hours=h), "close": round(price, 2)})
+    return points
+
+
 def load_csv(path: str) -> list[dict]:
     """Load a CSV with date,close columns. Raises ValueError on bad input."""
     rows: list[dict] = []

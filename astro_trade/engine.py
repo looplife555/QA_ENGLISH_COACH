@@ -1,16 +1,18 @@
 """Backtest engine: runs strategies over price data and scores them.
 
-Signal day t is acted on at the close of day t (astrological events are
-dated in advance, so there is no look-ahead bias in the signals). The
-portfolio is long/flat only (no shorting, no leverage).
+Astrological signals are day-driven: each calendar day gets one ephemeris
+snapshot, the strategy is consulted once, and the resulting position
+transition executes at that day's first bar close (no look-ahead bias -
+astrological events are dated in advance). Works on daily or intraday
+bars; Sharpe is annualized by the bar frequency. Long/flat only.
 """
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 
-from .ephemeris import AstroDay, compute_day
+from .ephemeris import compute_day
 from .strategies import Action, Signal, Strategy, default_strategies
 
 
@@ -70,7 +72,8 @@ class BacktestReport:
         }
 
 
-def _metrics(equity: list[dict], trades: list[Trade], initial: float) -> dict:
+def _metrics(equity: list[dict], trades: list[Trade], initial: float,
+             bars_per_year: int = 365) -> dict:
     """Return standard performance metrics from an equity curve."""
     if not equity:
         return {}
@@ -88,7 +91,7 @@ def _metrics(equity: list[dict], trades: list[Trade], initial: float) -> dict:
         mdd = min(mdd, pt["value"] / peak - 1.0)
     mdd *= 100.0
 
-    # Daily returns -> Sharpe.
+    # Per-bar returns -> Sharpe, annualized by bars-per-year.
     daily: list[float] = []
     for prev, cur in zip(equity, equity[1:]):
         if prev["value"] > 0:
@@ -98,7 +101,7 @@ def _metrics(equity: list[dict], trades: list[Trade], initial: float) -> dict:
         n = len(daily)
         mean = sum(daily) / n
         var = sum((r - mean) ** 2 for r in daily) / (n - 1)
-        sharpe = (mean / math.sqrt(var)) * math.sqrt(365.0) if var > 0 else 0.0
+        sharpe = (mean / math.sqrt(var)) * math.sqrt(bars_per_year) if var > 0 else 0.0
 
     closed = [t for t in trades if t.return_pct is not None]
     wins = [t for t in closed if t.return_pct > 0]
@@ -120,9 +123,25 @@ def _metrics(equity: list[dict], trades: list[Trade], initial: float) -> dict:
     }
 
 
+def _group_by_day(prices: list[dict]) -> list[tuple]:
+    """Group bars by calendar day: [(day_date, [bars...]), ...]."""
+    groups: list[tuple] = []
+    for p in prices:
+        d = p["date"].date()
+        if groups and groups[-1][0] == d:
+            groups[-1][1].append(p)
+        else:
+            groups.append((d, [p]))
+    return groups
+
+
 def _run_one(name: str, label: str, description: str, strategy: Strategy,
-             prices: list[dict], astro: list[AstroDay], initial: float,
-             fee_bps: float) -> StrategyResult:
+             prices: list[dict], astro_by_day: dict, groups: list[tuple],
+             initial: float, fee_bps: float, bars_per_year: int = 365) -> StrategyResult:
+    """Run one strategy. Astrological signals are day-driven: the strategy is
+    consulted once per calendar day and the resulting position transition is
+    executed at the close of that day's FIRST bar (the earliest possible
+    execution), while equity is tracked at every bar's close."""
     cash, shares = initial, 0.0
     position = False
     equity: list[dict] = []
@@ -132,39 +151,43 @@ def _run_one(name: str, label: str, description: str, strategy: Strategy,
 
     fee = 1.0 + fee_bps / 10000.0
     history: list[float] = []
-    for point, a in zip(prices, astro):
-        history.append(point["close"])
-        sig = strategy.on_day(a, point["close"], history)
-        price = point["close"]
+    for day_date, bars in groups:
+        a = astro_by_day[day_date]
+        first_price = bars[0]["close"]
+        history.append(first_price)
+        sig = strategy.on_day(a, first_price, history)
+
         if sig.action == Action.BUY and not position:
-            shares = cash / (price * fee)
+            shares = cash / (first_price * fee)
             cash = 0.0
             position = True
-            open_trade = Trade(a.date, None, price, None, None, sig.reason)
-            signals_out.append({"date": a.date.date().isoformat(), "action": "BUY",
+            open_trade = Trade(a.date, None, first_price, None, None, sig.reason)
+            signals_out.append({"date": day_date.isoformat(), "action": "BUY",
                                 "confidence": sig.confidence, "reason": sig.reason})
         elif sig.action == Action.SELL and position:
-            cash = shares * price * fee
+            cash = shares * first_price * fee
             shares = 0.0
             position = False
             open_trade.exit_date = a.date
-            open_trade.exit_price = price
-            open_trade.return_pct = (price / open_trade.entry_price - 1.0) * 100.0
+            open_trade.exit_price = first_price
+            open_trade.return_pct = (first_price / open_trade.entry_price - 1.0) * 100.0
             trades.append(open_trade)
             open_trade = None
-            signals_out.append({"date": a.date.date().isoformat(), "action": "SELL",
+            signals_out.append({"date": day_date.isoformat(), "action": "SELL",
                                 "confidence": sig.confidence, "reason": sig.reason})
-        value = cash + shares * price
-        equity.append({
-            "date": a.date.date().isoformat(),
-            "value": round(value, 2),
-            "price": price,
-            "in_market": position,
-        })
+
+        for bar in bars:
+            value = cash + shares * bar["close"]
+            equity.append({
+                "date": day_date.isoformat(),
+                "value": round(value, 2),
+                "price": bar["close"],
+                "in_market": position,
+            })
     # Close any open trade at the last price for metric completeness.
     if open_trade is not None and equity:
         last_price = equity[-1]["price"]
-        open_trade.exit_date = astro[-1].date
+        open_trade.exit_date = astro_by_day[groups[-1][0]].date
         open_trade.exit_price = last_price
         open_trade.return_pct = (last_price / open_trade.entry_price - 1.0) * 100.0
         trades.append(open_trade)
@@ -172,7 +195,7 @@ def _run_one(name: str, label: str, description: str, strategy: Strategy,
     return StrategyResult(
         name=name, label=label, description=description,
         equity=equity, trades=trades, signals=signals_out,
-        metrics=_metrics(equity, trades, initial),
+        metrics=_metrics(equity, trades, initial, bars_per_year),
     )
 
 
@@ -187,9 +210,11 @@ def _clone(strat: Strategy) -> Strategy:
 
 
 def _combined_result(strategies: list[Strategy], results: list[StrategyResult],
-                     prices: list[dict], astro: list[AstroDay], initial: float,
-                     fee_bps: float) -> StrategyResult:
-    """Aggregate: confidence-weighted vote across all strategies."""
+                     prices: list[dict], astro_by_day: dict, groups: list[tuple],
+                     initial: float, fee_bps: float,
+                     bars_per_year: int = 365) -> StrategyResult:
+    """Aggregate: confidence-weighted vote across all strategies (day-driven,
+    like _run_one, on fresh strategy clones)."""
     cash, shares = initial, 0.0
     position = False
     equity: list[dict] = []
@@ -200,51 +225,54 @@ def _combined_result(strategies: list[Strategy], results: list[StrategyResult],
     history: list[float] = []
     clones = [_clone(s) for s in strategies]
 
-    for point, a in zip(prices, astro):
-        history.append(point["close"])
+    for day_date, bars in groups:
+        a = astro_by_day[day_date]
+        first_price = bars[0]["close"]
+        history.append(first_price)
         # Confidence-weighted vote across all strategies (fresh clones so
         # the per-strategy runs keep their state).
         score = 0.0
         notes: list[str] = []
         for strat in clones:
-            sig = strat.on_day(a, point["close"], history)
+            sig = strat.on_day(a, first_price, history)
             if sig.action == Action.BUY:
                 score += sig.confidence
                 notes.append(f"{strat.label}: buy")
             elif sig.action == Action.SELL:
                 score -= sig.confidence
                 notes.append(f"{strat.label}: sell")
-        price = point["close"]
         # Require ~2 strategies' worth of agreement (score threshold 1.5) to
         # avoid churn from low-confidence single-strategy signals.
         if score >= 1.5 and not position:
-            shares = cash / (price * fee)
+            shares = cash / (first_price * fee)
             cash = 0.0
             position = True
-            open_trade = Trade(a.date, None, price, None, None, "Combined vote: " + "; ".join(notes))
-            signals_out.append({"date": a.date.date().isoformat(), "action": "BUY",
+            open_trade = Trade(a.date, None, first_price, None, None, "Combined vote: " + "; ".join(notes))
+            signals_out.append({"date": day_date.isoformat(), "action": "BUY",
                                 "confidence": round(score, 2), "reason": "Combined vote: " + "; ".join(notes)})
         elif score <= -1.5 and position:
-            cash = shares * price * fee
+            cash = shares * first_price * fee
             shares = 0.0
             position = False
             open_trade.exit_date = a.date
-            open_trade.exit_price = price
-            open_trade.return_pct = (price / open_trade.entry_price - 1.0) * 100.0
+            open_trade.exit_price = first_price
+            open_trade.return_pct = (first_price / open_trade.entry_price - 1.0) * 100.0
             trades.append(open_trade)
             open_trade = None
-            signals_out.append({"date": a.date.date().isoformat(), "action": "SELL",
+            signals_out.append({"date": day_date.isoformat(), "action": "SELL",
                                 "confidence": round(score, 2), "reason": "Combined vote: " + "; ".join(notes)})
-        value = cash + shares * price
-        equity.append({
-            "date": a.date.date().isoformat(),
-            "value": round(value, 2),
-            "price": price,
-            "in_market": position,
-        })
+
+        for bar in bars:
+            value = cash + shares * bar["close"]
+            equity.append({
+                "date": day_date.isoformat(),
+                "value": round(value, 2),
+                "price": bar["close"],
+                "in_market": position,
+            })
     if open_trade is not None and equity:
         last_price = equity[-1]["price"]
-        open_trade.exit_date = astro[-1].date
+        open_trade.exit_date = astro_by_day[groups[-1][0]].date
         open_trade.exit_price = last_price
         open_trade.return_pct = (last_price / open_trade.entry_price - 1.0) * 100.0
         trades.append(open_trade)
@@ -253,8 +281,21 @@ def _combined_result(strategies: list[Strategy], results: list[StrategyResult],
         name="combined", label="Combined (vote)",
         description="Confidence-weighted vote across all strategies.",
         equity=equity, trades=trades, signals=signals_out,
-        metrics=_metrics(equity, trades, initial),
+        metrics=_metrics(equity, trades, initial, bars_per_year),
     )
+
+
+def _infer_bars_per_year(prices: list[dict]) -> int:
+    """Estimate bars per year from the median spacing between consecutive bars."""
+    if len(prices) < 2:
+        return 365
+    gaps = [(prices[i + 1]["date"] - prices[i]["date"]).total_seconds() / 3600.0
+            for i in range(len(prices) - 1)]
+    gaps = sorted(g for g in gaps if g > 0)
+    if not gaps:
+        return 365
+    median_gap = gaps[len(gaps) // 2]
+    return max(1, round(24.0 * 365.25 / median_gap))
 
 
 def run_backtest(
@@ -262,15 +303,26 @@ def run_backtest(
     strategies: list[Strategy] | None = None,
     initial_cash: float = 10_000.0,
     fee_bps: float = 10.0,
+    bars_per_year: int | None = None,
 ) -> BacktestReport:
-    """Run every strategy (and the combined vote) over price data."""
+    """Run every strategy (and the combined vote) over price data.
+
+    Works on daily or intraday bars: astrological snapshots are computed
+    once per calendar day and signals execute at that day's first bar.
+    """
     strategies = strategies or default_strategies()
-    astro: list[AstroDay] = [compute_day(p["date"]) for p in prices]
+    if bars_per_year is None:
+        bars_per_year = _infer_bars_per_year(prices)
+    groups = _group_by_day(prices)
+    astro_by_day = {
+        d: compute_day(datetime(d.year, d.month, d.day, tzinfo=timezone.utc))
+        for d, _ in groups
+    }
 
     results: list[StrategyResult] = []
     for strat in strategies:
         res = _run_one(strat.name, strat.label, strat.description, strat,
-                       prices, astro, initial_cash, fee_bps)
+                       prices, astro_by_day, groups, initial_cash, fee_bps, bars_per_year)
         results.append(res)
 
     # Buy & hold benchmark.
@@ -283,8 +335,9 @@ def run_backtest(
             "price": p["close"],
             "in_market": True,
         })
-    bh_metrics = _metrics(bh_equity, [], initial_cash)
+    bh_metrics = _metrics(bh_equity, [], initial_cash, bars_per_year)
     bh_metrics["total_return_pct"] = round(bh_return, 2)
 
-    combined = _combined_result(strategies, results, prices, astro, initial_cash, fee_bps)
+    combined = _combined_result(strategies, results, prices, astro_by_day, groups,
+                                initial_cash, fee_bps, bars_per_year)
     return BacktestReport(results=results, buy_and_hold=bh_metrics, combined=combined)
