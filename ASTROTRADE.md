@@ -11,29 +11,42 @@ offline, no data downloads) and turns them into trading signals.
 
 ## Concepts → strategies
 
-| Astrological concept | Strategy | Rule |
-|---|---|---|
-| Lunar cycle | **Lunar Cycle** | New Moon = accumulation (buy); Full Moon = distribution (sell) |
-| Moon phase angle | **Moon-Phase Momentum** | Long during the waxing growth arc (elongation 45–135°), flat outside |
-| Mercury retrograde | **Mercury Retrograde Risk** | Flat while Mercury is retrograde (trade/communication disruption); re-enter when it turns direct |
-| Jupiter–Saturn cycle (~20y) | **Jupiter-Saturn Cycle** | Conjunction/square = expansion bias (long); trine/opposition = consolidation (flat); fires on regime changes |
-| Transits vs natal chart | **Transit Aspects** | Trades fast-planet (Moon/Mercury/Venus) aspects to the event natal chart (default: BTC inception 2009-01-03): trine/sextile = buy, square/opposition = sell |
-| Eclipses (node new/full Moon) | **Eclipse Reversal** | Flatten at eclipses (critical reversal risk), re-enter the next day |
+The first six are original concept implementations; the last six are
+**faithful ports of public open-source projects** (each class docstring names
+its source repository):
 
-Plus a **Combined** strategy: a confidence-weighted vote across all six.
+| Astrological concept | Strategy | Rule | Source |
+|---|---|---|---|
+| Lunar cycle | **Lunar Cycle** | New Moon = accumulation (buy); Full Moon = distribution (sell) | original |
+| Moon phase angle | **Moon-Phase Momentum** | Long during the waxing growth arc (elongation 45–135°), flat outside | original |
+| Mercury retrograde | **Mercury Retrograde Risk** | Flat while Mercury is retrograde (trade/communication disruption); re-enter when it turns direct | original |
+| Jupiter–Saturn cycle (~20y) | **Jupiter-Saturn Cycle** | Conjunction/square = expansion bias (long); trine/opposition = consolidation (flat); fires on regime changes | original |
+| Transits vs natal chart | **Transit Aspects** | Trades fast-planet (Moon/Mercury/Venus) aspects to the event natal chart (default: BTC inception 2009-01-03): trine/sextile = buy, square/opposition = sell | original |
+| Eclipses (node new/full Moon) | **Eclipse Reversal** | Flatten at eclipses (critical reversal risk), re-enter the next day | original |
+| Astro trend + MA crossover | **Astro-Trend + MA Cross** | Bull/bear astro trend from fast-planet aspects vs Sun/Jupiter, confirmed by SMA(31/62) crossover; exit on reversal | `financial-astrology-research/jesse-astrology-trading-strategy` (⭐113, AstroStrategyMA) |
+| Weighted composite score | **Moontrader Composite Score** | 0–100 score: phase bias, lunar declination/latitude, cardinal-ingress window, retrograde pressure, Moon aspects; ≥60 buy, ≤40 sell | `crossrobertj/moontrader` |
+| Bradley Siderograph | **Bradley Siderograph** | Weighted sum of planetary aspects + declination parallels/contraparallels as a momentum barometer | `winxdevop/gann-and-financial-astrology-indicators` |
+| Gann price-longitude levels | **Gann Planetary Levels** | Price-per-degree ratio converts planetary longitudes into dynamic levels; long above the Jupiter level | `winxdevop/gann-and-financial-astrology-indicators` (Gann/Mikula) |
+| Vedic nakshatra timing | **Vedic Nakshatra Timing** | Flat in blocked nakshatras (Ashwini, Bharani, Mrigashira, Punarvasu, Dhanishta) and near new/full Moon (lunar volatility gate) | `sonimaharshi1999/JyotishTrader` + `BhramhaAI/BHRAMHA-Trading-System` |
+| Planetary ingress seasons | **Sun Ingress Season** | Long from Sun's Aries ingress (equinox) to Libra ingress; flat otherwise | `winxdevop/gann-and-financial-astrology-indicators` |
+
+Plus a **Combined** strategy: a confidence-weighted vote across all twelve
+(requires ~2 strategies in agreement to fire).
 
 ## Astronomy core (`astro_trade/ephemeris.py`)
 
-- Geocentric **ecliptic longitudes** of the 7 classical bodies
-  (Sun, Moon, Mercury, Venus, Mars, Jupiter, Saturn) — real astronomy,
+- Geocentric **ecliptic longitudes** and **declinations** of the 7 classical
+  bodies (Sun, Moon, Mercury, Venus, Mars, Jupiter, Saturn) — real astronomy,
   computed offline from PyEphem's built-in orbital data.
 - **Moon phase**, illumination and elongation; **retrogrades** derived from
   direction of motion (12-hour longitude delta — verified against real
   Mercury retrograde dates).
 - **Angular aspects** (conjunction, sextile, square, trine, opposition)
-  with orbs.
+  with orbs, plus declination parallels/contraparallels.
 - **Eclipses**: new/full Moon with the Moon near the ecliptic (nodes).
 - **Natal charts**: planet positions at any event moment, for transit analysis.
+- **Vedic helpers**: nakshatra (lunar mansion) computation and cardinal
+  ingress windows for the ported strategies.
 
 ## Data (`astro_trade/data.py`)
 

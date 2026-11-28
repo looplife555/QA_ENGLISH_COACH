@@ -131,8 +131,10 @@ def _run_one(name: str, label: str, description: str, strategy: Strategy,
     open_trade: Trade | None = None
 
     fee = 1.0 + fee_bps / 10000.0
+    history: list[float] = []
     for point, a in zip(prices, astro):
-        sig = strategy.on_day(a, point["close"])
+        history.append(point["close"])
+        sig = strategy.on_day(a, point["close"], history)
         price = point["close"]
         if sig.action == Action.BUY and not position:
             shares = cash / (price * fee)
@@ -174,6 +176,16 @@ def _run_one(name: str, label: str, description: str, strategy: Strategy,
     )
 
 
+def _clone(strat: Strategy) -> Strategy:
+    """A fresh copy of a strategy with its state reset (for the combined vote,
+    which must not consume the state of the per-strategy runs)."""
+    import copy
+
+    clone = copy.deepcopy(strat)
+    clone.reset()
+    return clone
+
+
 def _combined_result(strategies: list[Strategy], results: list[StrategyResult],
                      prices: list[dict], astro: list[AstroDay], initial: float,
                      fee_bps: float) -> StrategyResult:
@@ -185,14 +197,17 @@ def _combined_result(strategies: list[Strategy], results: list[StrategyResult],
     signals_out: list[dict] = []
     fee = 1.0 + fee_bps / 10000.0
     open_trade: Trade | None = None
+    history: list[float] = []
+    clones = [_clone(s) for s in strategies]
 
     for point, a in zip(prices, astro):
-        # Confidence-weighted vote across all strategies (state persists on
-        # the strategy objects, so re-running them here is consistent).
+        history.append(point["close"])
+        # Confidence-weighted vote across all strategies (fresh clones so
+        # the per-strategy runs keep their state).
         score = 0.0
         notes: list[str] = []
-        for strat in strategies:
-            sig = strat.on_day(a, point["close"])
+        for strat in clones:
+            sig = strat.on_day(a, point["close"], history)
             if sig.action == Action.BUY:
                 score += sig.confidence
                 notes.append(f"{strat.label}: buy")
@@ -200,14 +215,16 @@ def _combined_result(strategies: list[Strategy], results: list[StrategyResult],
                 score -= sig.confidence
                 notes.append(f"{strat.label}: sell")
         price = point["close"]
-        if score >= 0.5 and not position:
+        # Require ~2 strategies' worth of agreement (score threshold 1.5) to
+        # avoid churn from low-confidence single-strategy signals.
+        if score >= 1.5 and not position:
             shares = cash / (price * fee)
             cash = 0.0
             position = True
             open_trade = Trade(a.date, None, price, None, None, "Combined vote: " + "; ".join(notes))
             signals_out.append({"date": a.date.date().isoformat(), "action": "BUY",
                                 "confidence": round(score, 2), "reason": "Combined vote: " + "; ".join(notes)})
-        elif score <= -0.5 and position:
+        elif score <= -1.5 and position:
             cash = shares * price * fee
             shares = 0.0
             position = False

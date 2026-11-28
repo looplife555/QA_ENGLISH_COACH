@@ -81,6 +81,58 @@ def retrograde_status(dt: datetime) -> dict[str, bool]:
     return out
 
 
+def declinations(dt: datetime) -> dict[str, float]:
+    """Geocentric apparent declination (degrees) of every classical body."""
+    out: dict[str, float] = {}
+    for name, cls in _PLANET_CLASSES.items():
+        body = cls()
+        body.compute(ephem.Date(dt.replace(tzinfo=timezone.utc)))
+        out[name] = math.degrees(float(body.a_dec))
+    return out
+
+
+# Vedic lunar mansions (nakshatras) - 27 segments of 13.333 deg starting
+# at 0 deg Aries (Ashwini). Used by the Vedic timing strategy.
+NAKSHATRAS = (
+    "Ashwini", "Bharani", "Krittika", "Rohini", "Mrigashira", "Ardra",
+    "Punarvasu", "Pushya", "Ashlesha", "Magha", "Purva Phalguni",
+    "Uttara Phalguni", "Hastha", "Chitra", "Swati", "Vishakha",
+    "Anuradha", "Jyeshtha", "Moola", "Purva Ashadha", "Uttara Ashadha",
+    "Shravana", "Dhanishta", "Satabhisha", "Purva Bhadrapada",
+    "Uttara Bhadrapada", "Revati",
+)
+
+# Nakshatra names treated as blocked for trading (per BHRAMHA-Trading-System).
+BLOCKED_NAKSHATRAS = frozenset({
+    "Ashwini", "Dhanishta", "Bharani", "Mrigashira", "Punarvasu",
+})
+
+
+def nakshatra_of(longitude: float) -> tuple[str, int]:
+    """Nakshatra (name, 0-26 index) for an ecliptic longitude."""
+    idx = int(longitude // (360.0 / 27.0)) % 27
+    return NAKSHATRAS[idx], idx
+
+
+def moon_nakshatra(dt: datetime) -> tuple[str, int]:
+    """The Moon's nakshatra (name, 0-26 index) at dt, from ecliptic longitude."""
+    return nakshatra_of(_to_ecliptic_lon(ephem.Moon, dt)[0])
+
+
+# Cardinal points (Aries 0, Cancer 90, Libra 180, Capricorn 270) - the
+# equinox/solstice anchors used for ingress windows.
+CARDINAL_POINTS = (0.0, 90.0, 180.0, 270.0)
+
+
+def in_cardinal_window(longitude: float, width: float = 3.0) -> bool:
+    """True if a longitude is within `width` degrees of a cardinal point."""
+    for c in CARDINAL_POINTS:
+        d = abs(longitude - c)
+        if min(d, 360.0 - d) <= width:
+            return True
+    return False
+
+
 def moon_elongation(dt: datetime) -> float:
     """Moon's angular distance from the Sun (0 = new, 180 = full)."""
     lons = planet_longitudes(dt)
@@ -142,6 +194,7 @@ class AstroDay:
     moon_illumination: float
     retrogrades: dict[str, bool]
     aspects: list[Aspect]
+    declinations: dict[str, float]
     is_new_moon: bool
     is_full_moon: bool
     is_eclipse: bool
@@ -157,6 +210,7 @@ class AstroDay:
 def compute_day(dt: datetime) -> AstroDay:
     """Build the full AstroDay snapshot for one day (computed at 00:00 UTC)."""
     lons = planet_longitudes(dt)
+    decl = declinations(dt)
     elong = moon_elongation(dt)
     e = (elong + 360.0) % 360.0
     is_new = e < 6.5 or e >= 353.5
@@ -173,6 +227,7 @@ def compute_day(dt: datetime) -> AstroDay:
         moon_illumination=(1.0 - math.cos(math.radians(elong))) / 2.0,
         retrogrades=retrograde_status(dt),
         aspects=compute_aspects(lons),
+        declinations=decl,
         is_new_moon=is_new,
         is_full_moon=is_full,
         is_eclipse=is_eclipse,

@@ -9,7 +9,14 @@ This package is an educational/experimental toy for exploring how such
 signals would behave against price data. It is NOT financial advice.
 """
 
-from .ephemeris import AstroDay, NatalChart, compute_day, aspect_between, next_events
+from .ephemeris import (
+    AstroDay,
+    NatalChart,
+    compute_day,
+    aspect_between,
+    nakshatra_of,
+    next_events,
+)
 from .strategies import (
     Action,
     Signal,
@@ -20,6 +27,12 @@ from .strategies import (
     JupiterSaturnCycleStrategy,
     TransitAspectStrategy,
     EclipseReversalStrategy,
+    AstroTrendMAStrategy,
+    MoontraderScoreStrategy,
+    BradleySiderographStrategy,
+    GannPlanetaryLevelStrategy,
+    VedicNakshatraStrategy,
+    SunIngressSeasonStrategy,
     default_strategies,
 )
 from .engine import run_backtest, BacktestReport
@@ -30,6 +43,7 @@ __all__ = [
     "NatalChart",
     "compute_day",
     "aspect_between",
+    "nakshatra_of",
     "next_events",
     "Action",
     "Signal",
@@ -40,6 +54,12 @@ __all__ = [
     "JupiterSaturnCycleStrategy",
     "TransitAspectStrategy",
     "EclipseReversalStrategy",
+    "AstroTrendMAStrategy",
+    "MoontraderScoreStrategy",
+    "BradleySiderographStrategy",
+    "GannPlanetaryLevelStrategy",
+    "VedicNakshatraStrategy",
+    "SunIngressSeasonStrategy",
     "default_strategies",
     "run_backtest",
     "BacktestReport",
