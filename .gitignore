@@ -1,0 +1,12 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# AstroTrade uploads and runtime data
+data/uploads/
+
+# OS
+.DS_Store
+Thumbs.db
