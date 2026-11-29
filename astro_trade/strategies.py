@@ -98,6 +98,9 @@ class Strategy:
     # bar instead of the lightweight Moon-only snapshot. Needed by
     # strategies that reference outer-planet aspects (Mars-Jupiter, etc.).
     full_ephemeris = False
+    # When False, the engine disables the stop-loss manager for this
+    # strategy (used by buy & hold which should hold to the end).
+    use_stop_loss = True
 
     def __init__(self) -> None:
         self.state: dict = {}
@@ -2481,6 +2484,56 @@ class JupiterSaturnConjunctionStrategy(Strategy):
 # ---------------------------------------------------------------------------
 # Alpha Strategy — meta-strategy combining all strategies
 # ---------------------------------------------------------------------------
+class BuyHoldStrategy(Strategy):
+    """Buy & Hold: buy at whatever price the first bar closes at, hold
+    through the entire backtest period, and sell at the last bar's close.
+
+    This is the simplest possible strategy — no indicators, no astrology,
+    no TP/SL. It simply enters on bar 0 and exits on the final bar.
+
+    The engine sets ``strategy.state["total_bars"]`` before running, so
+    the strategy can detect the last bar by comparing ``len(history)``
+    against that count.
+    """
+
+    name = "buy_hold"
+    label = "Buy & Hold"
+    description = "Buy on first bar, hold, sell on last bar."
+
+    intraday = False
+    use_stop_loss = False
+
+    def on_day(self, day: AstroDay, price: float, history: list[float] | None = None,
+               vwap: float | None = None, vwap_history: list[float] | None = None) -> Signal:
+        history = history or []
+        total = self.state.get("total_bars", 0)
+
+        # Buy on the first bar.
+        if not self.state.get("long"):
+            self.state["long"] = True
+            return Signal(
+                Action.BUY, 0.9,
+                f"Buy & Hold: bought at {price:.2f} on {day.date}",
+                {"entry_price": round(price, 2), "bar": len(history)},
+            )
+
+        # Sell on the last bar.
+        if total > 0 and len(history) >= total:
+            self.state["long"] = False
+            return Signal(
+                Action.SELL, 0.9,
+                f"Buy & Hold: sold at {price:.2f} on {day.date}",
+                {"exit_price": round(price, 2), "bar": len(history)},
+            )
+
+        # Hold in between.
+        return Signal(
+            Action.HOLD, 0.0,
+            f"Buy & Hold: holding (bar {len(history)} of {total})",
+            {"bar": len(history), "total": total},
+        )
+
+
 class AlphaStrategy(Strategy):
     """Alpha: a meta-strategy that aggregates all strategies into a single
     consensus signal with explicit Entry, Exit, Take-Profit (TP), and
@@ -2739,6 +2792,7 @@ def default_strategies() -> list[Strategy]:
     """The full strategy lineup: astrology concepts, traditional TA
     strategies, and astrology+indicator hybrids."""
     return [
+        BuyHoldStrategy(),
         AlphaStrategy(),
         LunarCycleStrategy(),
         MoonPhaseMomentumStrategy(),
