@@ -90,6 +90,10 @@ class Strategy:
     # When True, the engine evaluates this strategy at every bar (with a
     # Moon-only snapshot) instead of once per calendar day.
     intraday = False
+    # When True (intraday only), request a full ephemeris snapshot at each
+    # bar instead of the lightweight Moon-only snapshot. Needed by
+    # strategies that reference outer-planet aspects (Mars-Jupiter, etc.).
+    full_ephemeris = False
 
     def __init__(self) -> None:
         self.state: dict = {}
@@ -1986,6 +1990,482 @@ class GannHexagonStrategy(Strategy):
                        "vwap": round(gann_price, 2)})
 
 
+
+# ---------------------------------------------------------------------------
+# Enhanced / reference-based strategies (from astrology finance books)
+# ---------------------------------------------------------------------------
+class MoonHarmonicIntradayStrategy(Strategy):
+    """Intraday Moon-cycle strategy using harmonic timing from the
+    Astro Gann reference.
+
+    The Moon cycle is 8-10 days for intraday market timing. The S&P
+    cycle is ~3 days. Harmonic divisions:
+    - 6 hours = 1/4 of a day = 8th harmonic
+    - 4 hours = 1/6 of a day = 6th harmonic
+    - 3 hours = 1/8 of a day = 4th harmonic
+
+    This strategy enters long when the Moon elongation crosses into the
+    waxing growth arc (45-135°, Full Moon approaching) and exits when
+    it crosses into the waning arc (225-315°, New Moon approaching).
+    Additional entry triggers at Moon-Sun 90° (First Quarter) and
+    270° (Last Quarter) intraday turning points.
+    """
+
+    name = "moon_harmonic"
+    label = "Moon Harmonic Intraday"
+    description = "Intraday Moon elongation arcs + quarter-Moon turning points."
+    intraday = True
+
+    def on_day(self, day: AstroDay, price: float, history: list[float] | None = None,
+               vwap: float | None = None, vwap_history: list[float] | None = None) -> Signal:
+        e = (day.moon_elongation + 360.0) % 360.0
+        in_waxing = 45.0 <= e <= 135.0
+        in_waning = 225.0 <= e <= 315.0
+        at_quarter = abs(e - 90.0) < 5.0 or abs(e - 270.0) < 5.0
+
+        # Track transition into waxing arc for entry.
+        was_waxing = self.state.get("was_waxing", False)
+        self.state["was_waxing"] = in_waxing
+
+        position = self.state.get("long", False)
+        init = self._ensure_entry(in_waxing, "Entered waxing Moon arc (45-135°)")
+        if init is not None:
+            return init
+
+        if not position and (in_waxing or at_quarter):
+            self.state["long"] = True
+            return Signal(Action.BUY, 0.65,
+                          f"Moon harmonic BUY: elongation {e:.1f}° (waxing={in_waxing}, quarter={at_quarter})",
+                          {"elongation": round(e, 1), "phase": day.moon_phase})
+        if position and in_waning:
+            self.state["long"] = False
+            return Signal(Action.SELL, 0.65,
+                          f"Moon harmonic SELL: elongation {e:.1f}° (waning arc)",
+                          {"elongation": round(e, 1), "phase": day.moon_phase})
+        return Signal(Action.HOLD, 0.0,
+                      f"Moon harmonic: elongation {e:.1f}°, phase {day.moon_phase}",
+                      {"elongation": round(e, 1), "phase": day.moon_phase})
+
+
+class MarsJupiterTimingStrategy(Strategy):
+    """Mars-Jupiter timing strategy from the Astro Gann reference.
+
+    Mars-Jupiter aspects affect stocks and bonds within 3-5 days and
+    the effect lasts 7-21 days. The lunar effect with Mars-Jupiter is
+    even more powerful. This strategy enters on a Mars-Jupiter trine
+    or sextile (bullish) and exits on a square or opposition.
+
+    Uses the full ephemeris (all 7 planets) at each bar.
+    """
+
+    name = "mars_jupiter"
+    label = "Mars-Jupiter Timing"
+    description = "Trade Mars-Jupiter aspects: trine/sextile=buy, square/opposition=sell."
+    intraday = True
+    full_ephemeris = True
+
+    BULLISH = {"trine", "sextile"}
+    BEARISH = {"square", "opposition"}
+
+    def on_day(self, day: AstroDay, price: float, history: list[float] | None = None,
+               vwap: float | None = None, vwap_history: list[float] | None = None) -> Signal:
+        mj = day.aspect("Mars", "Jupiter")
+        if mj is None:
+            return Signal(Action.HOLD, 0.0, "No Mars-Jupiter aspect this bar",
+                          {"day_aspects": len(day.aspects)})
+        bullish = mj.kind in self.BULLISH
+        bearish = mj.kind in self.BEARISH
+        position = self.state.get("long", False)
+        prev_bull = self.state.get("was_bullish", False)
+        self.state["was_bullish"] = bullish
+
+        init = self._ensure_entry(bullish and not bearish,
+                                  f"Mars {mj.kind} Jupiter ({mj.separation:.1f}°)")
+        if init is not None:
+            return init
+
+        if bullish and not bearish and not position:
+            self.state["long"] = True
+            return Signal(Action.BUY, 0.7,
+                          f"Mars-Jupiter BUY: {mj.kind} ({mj.separation:.1f}°)",
+                          {"aspect": mj.kind, "separation": round(mj.separation, 1)})
+        if bearish and not bullish and position:
+            self.state["long"] = False
+            return Signal(Action.SELL, 0.65,
+                          f"Mars-Jupiter SELL: {mj.kind} ({mj.separation:.1f}°)",
+                          {"aspect": mj.kind, "separation": round(mj.separation, 1)})
+        return Signal(Action.HOLD, 0.0,
+                      f"Mars-Jupiter {mj.kind} ({mj.separation:.1f}°), no transition",
+                      {"aspect": mj.kind, "separation": round(mj.separation, 1)})
+
+
+class AspectStrengthStrategy(Strategy):
+    """Aspect-strength strategy using the ranking from the Astro Gann reference.
+
+    From the reference:
+    - Square 90° and 270°: Weak
+    - Opposition 180°: Weak
+    - Trine 120° and 240°: Strong
+    - Sextile 60° and 300°: Strong
+    - Conjunction 0°: Strong
+
+    Hard aspects (0°, 90°, 180°, 270°) cause Change In Trend (CIT).
+    This strategy counts strong vs weak aspects involving the fast planets
+    (Moon, Mercury, Venus) and enters when strong aspects dominate.
+    """
+
+    name = "aspect_strength"
+    label = "Aspect Strength"
+    description = "Count strong vs weak aspects among fast planets; enter on strong dominance."
+    intraday = True
+    full_ephemeris = True
+
+    # Aspect strength ranking from the reference.
+    STRONG = {"conjunction", "trine", "sextile"}
+    WEAK = {"square", "opposition"}
+    FAST_PLANETS = ("Moon", "Mercury", "Venus")
+
+    def on_day(self, day: AstroDay, price: float, history: list[float] | None = None,
+               vwap: float | None = None, vwap_history: list[float] | None = None) -> Signal:
+        strong = 0
+        weak = 0
+        hits: list[str] = []
+        for asp in day.aspects:
+            if asp.planet_a in self.FAST_PLANETS or asp.planet_b in self.FAST_PLANETS:
+                if asp.kind in self.STRONG:
+                    strong += 1
+                    hits.append(f"{asp.planet_a}{asp.kind}{asp.planet_b}")
+                elif asp.kind in self.WEAK:
+                    weak += 1
+                    hits.append(f"{asp.planet_a}{asp.kind}{asp.planet_b}")
+
+        position = self.state.get("long", False)
+        bullish = strong > weak and strong >= 1
+        self.state["strong"], self.state["weak"] = strong, weak
+
+        init = self._ensure_entry(bullish, "Strong aspects dominate fast planets")
+        if init is not None:
+            return init
+
+        if bullish and not position:
+            self.state["long"] = True
+            return Signal(Action.BUY, min(0.6 + 0.1 * (strong - weak), 0.85),
+                          f"Strong aspects dominate (strong={strong}, weak={weak})",
+                          {"strong": strong, "weak": weak, "hits": hits[:5]})
+        if weak > strong and position:
+            self.state["long"] = False
+            return Signal(Action.SELL, 0.6,
+                          f"Weak aspects dominate (strong={strong}, weak={weak})",
+                          {"strong": strong, "weak": weak})
+        return Signal(Action.HOLD, 0.0,
+                      f"Aspects: strong={strong}, weak={weak}",
+                      {"strong": strong, "weak": weak})
+
+
+class MercuryMoonFluxStrategy(Strategy):
+    """Mercury-Moon flux strategy from the Astro Gann reference.
+
+    Mercury flux line repels price if above the Moon and supports price
+    if below the Moon. When Mercury is conjunct or opposite another
+    planet, a daily inversion occurs.
+
+    This strategy compares Mercury's ecliptic longitude to the Moon's:
+    - Mercury above Moon → price repulsion (bearish bias)
+    - Mercury below Moon → price support (bullish bias)
+    """
+
+    name = "mercury_moon_flux"
+    label = "Mercury-Moon Flux"
+    description = "Mercury above Moon repels price; below Moon supports price."
+    intraday = True
+    full_ephemeris = True
+
+    def on_day(self, day: AstroDay, price: float, history: list[float] | None = None,
+               vwap: float | None = None, vwap_history: list[float] | None = None) -> Signal:
+        merc_lon = day.longitudes.get("Mercury", 0.0)
+        moon_lon = day.longitudes.get("Moon", 0.0)
+        # Angular separation from Moon to Mercury (0=conjunct, 180=opposite).
+        sep = (merc_lon - moon_lon + 180.0) % 360.0 - 180.0
+        # "Above" = Mercury ahead of Moon (positive separation in the
+        # direction of orbital motion). Repulsion when Mercury leads.
+        mercury_above = sep > 0
+        bullish = not mercury_above
+
+        position = self.state.get("long", False)
+        prev_bullish = self.state.get("was_bullish", None)
+        self.state["was_bullish"] = bullish
+        self.state["mercury_moon_sep"] = round(sep, 1)
+
+        init = self._ensure_entry(bullish, f"Mercury below Moon (sep {sep:.1f}°)")
+        if init is not None:
+            return init
+
+        if bullish and not position and prev_bullish is not None and prev_bullish is False:
+            self.state["long"] = True
+            return Signal(Action.BUY, 0.6,
+                          f"Mercury-Moon flux BUY: Mercury below Moon (sep {sep:.1f}°)",
+                          {"separation": round(sep, 1)})
+        if not bullish and position and prev_bullish is not None and prev_bullish is True:
+            self.state["long"] = False
+            return Signal(Action.SELL, 0.6,
+                          f"Mercury-Moon flux SELL: Mercury above Moon (sep {sep:.1f}°)",
+                          {"separation": round(sep, 1)})
+        return Signal(Action.HOLD, 0.0,
+                      f"Mercury-Moon sep {sep:.1f}°, flux={'support' if bullish else 'repel'}",
+                      {"separation": round(sep, 1)})
+
+
+class ZodiacSignTimingStrategy(Strategy):
+    """Zodiac sign strength timing from the Astro Gann reference.
+
+    During trading hours, the strongest zodiac signs are: 9, 10, 4, 11
+    (corresponding to Pisces, Aries, Cancer, Aquarius). Sign strength
+    ranking (strongest to weakest):
+    Aries, Capricorn, Libra, Cancer, Aquarius, Scorpio, Sagittarius,
+    Pisces, Taurus, Gemini, Leo, Virgo.
+
+    This strategy enters long when the Sun is in a strong zodiac sign
+    (top 4 during trading hours) and exits when in a weak sign.
+    """
+
+    name = "zodiac_timing"
+    label = "Zodiac Sign Timing"
+    description = "Long when Sun is in a strong zodiac sign (Aries, Capricorn, Libra, Cancer)."
+    intraday = True
+    full_ephemeris = True
+
+    # Strongest 4 signs during trading hours (from reference).
+    STRONG_SIGNS = {"Aries", "Capricorn", "Libra", "Cancer"}
+    # Sign start longitudes (tropical zodiac, 0° = Aries).
+    SIGN_BOUNDS = [(0, "Aries"), (30, "Taurus"), (60, "Gemini"), (90, "Cancer"),
+                   (120, "Leo"), (150, "Virgo"), (180, "Libra"), (210, "Scorpio"),
+                   (240, "Sagittarius"), (270, "Capricorn"), (300, "Aquarius"),
+                   (330, "Pisces")]
+
+    def _sign_of(self, lon: float) -> str:
+        for start, name in self.SIGN_BOUNDS:
+            if start <= lon < start + 30:
+                return name
+        return "Aries"
+
+    def on_day(self, day: AstroDay, price: float, history: list[float] | None = None,
+               vwap: float | None = None, vwap_history: list[float] | None = None) -> Signal:
+        sun_lon = day.longitudes.get("Sun", 0.0)
+        sign = self._sign_of(sun_lon)
+        in_strong = sign in self.STRONG_SIGNS
+
+        position = self.state.get("long", False)
+        prev_strong = self.state.get("was_strong", None)
+        self.state["was_strong"] = in_strong
+        self.state["sun_sign"] = sign
+
+        init = self._ensure_entry(in_strong, f"Sun in strong sign {sign}")
+        if init is not None:
+            return init
+
+        if in_strong and not position and prev_strong is False:
+            self.state["long"] = True
+            return Signal(Action.BUY, 0.6,
+                          f"Zodiac timing BUY: Sun in {sign} (strong sign)",
+                          {"sign": sign, "sun_longitude": round(sun_lon, 1)})
+        if not in_strong and position and prev_strong is True:
+            self.state["long"] = False
+            return Signal(Action.SELL, 0.55,
+                          f"Zodiac timing SELL: Sun in {sign} (weak sign)",
+                          {"sign": sign, "sun_longitude": round(sun_lon, 1)})
+        return Signal(Action.HOLD, 0.0,
+                      f"Sun in {sign} ({'strong' if in_strong else 'weak'})",
+                      {"sign": sign, "sun_longitude": round(sun_lon, 1)})
+
+
+class GannDeathLineStrategy(Strategy):
+    """Gann Death Line strategy from the Astro Gann reference.
+
+    The Gann Death Line occurs when outer planets form a trine or square.
+    This is a caution/reversal signal. This strategy flattens when any
+    outer planet (Jupiter, Saturn, Uranus, Neptune, Pluto) forms a
+    trine or square with another outer planet, and re-enters when
+    the aspect passes.
+
+    Note: PyEphem covers 7 classical bodies. Uranus, Neptune, and Pluto
+    are not in the 7-planet set, so this strategy uses Jupiter-Saturn
+    and Saturn's aspects to the other classical outer planets.
+    """
+
+    name = "gann_death_line"
+    label = "Gann Death Line"
+    description = "Flat when outer planets (Jupiter/Saturn) form trine or square."
+    intraday = True
+    full_ephemeris = True
+
+    DEATH_ASPECTS = {"trine", "square"}
+    OUTER_PLANETS = ("Jupiter", "Saturn")
+
+    def on_day(self, day: AstroDay, price: float, history: list[float] | None = None,
+               vwap: float | None = None, vwap_history: list[float] | None = None) -> Signal:
+        # Check all aspects between outer planets for death-line patterns.
+        death_hit = None
+        for asp in day.aspects:
+            if (asp.planet_a in self.OUTER_PLANETS and
+                    asp.planet_b in self.OUTER_PLANETS and
+                    asp.kind in self.DEATH_ASPECTS):
+                death_hit = asp
+                break
+
+        position = self.state.get("long", False)
+        flat = self.state.get("flat", False)
+
+        if death_hit and not flat:
+            self.state["flat"] = True
+            return Signal(Action.SELL, 0.7,
+                          f"Gann Death Line: {death_hit.planet_a} {death_hit.kind} {death_hit.planet_b} ({death_hit.separation:.1f}°)",
+                          {"aspect": death_hit.kind, "separation": round(death_hit.separation, 1)})
+        if not death_hit and flat:
+            self.state["flat"] = False
+            return Signal(Action.BUY, 0.6,
+                          "Gann Death Line passed - re-entering",
+                          {"aspect": None})
+        return Signal(Action.HOLD, 0.0,
+                      f"No Death Line aspect" if not death_hit else
+                      f"Death Line active: {death_hit.planet_a}{death_hit.kind}{death_hit.planet_b}",
+                      {"death_line": death_hit is not None})
+
+
+class VenusAspectMomentumStrategy(Strategy):
+    """Venus aspect momentum from the Astro Gann reference.
+
+    Venus aspects affect Gold in 2 days to last 5-10 days. Geocentric
+    Venus is positive when conjunct or trine, negative when opposition
+    or square. Uranus-Venus affects S&P (strong = conjunct & trine;
+    weak = opposition and square).
+
+    This strategy trades Venus aspects to Jupiter and Saturn:
+    - Conjunction/Trine to Jupiter → bullish (Venus attracts price, Jupiter is Bull)
+    - Square/Opposition to Saturn → bearish (Saturn depresses)
+    """
+
+    name = "venus_aspect"
+    label = "Venus Aspect Momentum"
+    description = "Venus-Jupiter=bullish, Venus-Saturn square/opposition=bearish."
+    intraday = True
+    full_ephemeris = True
+
+    BULLISH_VENUS = {"conjunction", "trine", "sextile"}
+    BEARISH_VENUS = {"square", "opposition"}
+
+    def on_day(self, day: AstroDay, price: float, history: list[float] | None = None,
+               vwap: float | None = None, vwap_history: list[float] | None = None) -> Signal:
+        bull = 0
+        bear = 0
+        hits: list[str] = []
+
+        # Venus-Jupiter: bullish aspects.
+        vj = day.aspect("Venus", "Jupiter")
+        if vj and vj.kind in self.BULLISH_VENUS:
+            bull += 2
+            hits.append(f"Venus {vj.kind} Jupiter")
+        if vj and vj.kind in self.BEARISH_VENUS:
+            bear += 1
+            hits.append(f"Venus {vj.kind} Jupiter")
+
+        # Venus-Saturn: square/opposition bearish, trine/sextile mildly bullish.
+        vs = day.aspect("Venus", "Saturn")
+        if vs and vs.kind in self.BEARISH_VENUS:
+            bear += 2
+            hits.append(f"Venus {vs.kind} Saturn")
+        if vs and vs.kind in {"trine", "sextile"}:
+            bull += 1
+            hits.append(f"Venus {vs.kind} Saturn")
+
+        position = self.state.get("long", False)
+        bullish = bull > bear
+        self.state["bull"], self.state["bear"] = bull, bear
+
+        init = self._ensure_entry(bullish, "Venus aspects bullish")
+        if init is not None:
+            return init
+
+        if bullish and not position:
+            self.state["long"] = True
+            return Signal(Action.BUY, min(0.6 + 0.1 * (bull - bear), 0.85),
+                          f"Venus momentum BUY: bull={bull}, bear={bear}",
+                          {"bull": bull, "bear": bear, "hits": hits[:5]})
+        if bear > bull and position:
+            self.state["long"] = False
+            return Signal(Action.SELL, 0.6,
+                          f"Venus momentum SELL: bull={bull}, bear={bear}",
+                          {"bull": bull, "bear": bear})
+        return Signal(Action.HOLD, 0.0,
+                      f"Venus aspects: bull={bull}, bear={bear}",
+                      {"bull": bull, "bear": bear})
+
+
+class JupiterSaturnConjunctionStrategy(Strategy):
+    """Enhanced Jupiter-Saturn cycle strategy with sub-cycle awareness.
+
+    From the reference: Saturn-Jupiter form a long-term 12-year cycle.
+    Conjunctions and squares = expansion bias (long); trines and
+    oppositions = consolidation (flat). The 20-year cycle marks macro
+    regimes.
+
+    This is an enhancement of JupiterSaturnCycleStrategy that also
+    considers the Moon's position relative to Jupiter-Saturn for
+    short-term confirmation.
+    """
+
+    name = "jupi_sat_conj"
+    label = "Jupiter-Saturn Conjunction"
+    description = "Enhanced Jupiter-Saturn cycle with Moon confirmation."
+    intraday = True
+    full_ephemeris = True
+
+    EXPAND = {"conjunction", "square"}
+    CONSOLIDATE = {"trine", "opposition"}
+
+    def on_day(self, day: AstroDay, price: float, history: list[float] | None = None,
+               vwap: float | None = None, vwap_history: list[float] | None = None) -> Signal:
+        js = day.aspect("Jupiter", "Saturn")
+        if js is None:
+            return Signal(Action.HOLD, 0.0, "No Jupiter-Saturn aspect this bar")
+
+        bullish = js.kind in self.EXPAND
+        consolidate = js.kind in self.CONSOLIDATE
+
+        # Moon confirmation: Moon trine/sextile Jupiter adds bullish weight.
+        moon_conf = 0
+        for jup_planet in ("Jupiter",):
+            mj = day.aspect("Moon", jup_planet)
+            if mj and mj.kind in {"trine", "sextile"}:
+                moon_conf += 1
+
+        position = self.state.get("long", False)
+        prev_bullish = self.state.get("was_bullish", None)
+        self.state["was_bullish"] = bullish
+        self.state["moon_conf"] = moon_conf
+
+        adjusted_bullish = bullish or (bullish is False and moon_conf > 0 and js.separation < 3.0)
+
+        init = self._ensure_entry(adjusted_bullish,
+                                  f"Jupiter {js.kind} Saturn ({js.separation:.1f}°) + Moon conf {moon_conf}")
+        if init is not None:
+            return init
+
+        if adjusted_bullish and not position and prev_bullish is False:
+            self.state["long"] = True
+            return Signal(Action.BUY, min(0.6 + 0.05 * moon_conf, 0.8),
+                          f"Jupiter-Saturn {js.kind} ({js.separation:.1f}°) - expansion + Moon confirm",
+                          {"aspect": js.kind, "separation": round(js.separation, 1),
+                           "moon_confirmation": moon_conf})
+        if consolidate and position and prev_bullish is True:
+            self.state["long"] = False
+            return Signal(Action.SELL, 0.65,
+                          f"Jupiter-Saturn {js.kind} ({js.separation:.1f}°) - consolidation",
+                          {"aspect": js.kind, "separation": round(js.separation, 1)})
+        return Signal(Action.HOLD, 0.0,
+                      f"Jupiter-Saturn {js.kind} ({js.separation:.1f}°), Moon conf={moon_conf}",
+                      {"aspect": js.kind, "separation": round(js.separation, 1)})
+
+
 def default_strategies() -> list[Strategy]:
     """The full strategy lineup: astrology concepts, traditional TA
     strategies, and astrology+indicator hybrids."""
@@ -2033,4 +2513,12 @@ def default_strategies() -> list[Strategy]:
         GannAngleFanStrategy(),
         GannTimeCycleStrategy(),
         GannHexagonStrategy(),
+        MoonHarmonicIntradayStrategy(),
+        MarsJupiterTimingStrategy(),
+        AspectStrengthStrategy(),
+        MercuryMoonFluxStrategy(),
+        ZodiacSignTimingStrategy(),
+        GannDeathLineStrategy(),
+        VenusAspectMomentumStrategy(),
+        JupiterSaturnConjunctionStrategy(),
     ]
