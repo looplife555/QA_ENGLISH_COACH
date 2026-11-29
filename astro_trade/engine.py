@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 
 from .ephemeris import compute_day, compute_moon_day
 from .strategies import Action, Signal, Strategy, default_strategies
+from .stoploss import StopLossManager, StopLossConfig, default_config, intraday_config
 
 
 @dataclass
@@ -29,6 +30,8 @@ class Trade:
     entry_confidence: float = 0.0
     exit_confidence: float = 0.0
     pnl: float | None = None
+    stop_loss_price: float | None = None
+    exit_type: str = "strategy"
 
     def to_dict(self) -> dict:
         return {
@@ -45,6 +48,8 @@ class Trade:
             "entry_confidence": self.entry_confidence,
             "exit_confidence": self.exit_confidence,
             "pnl": round(self.pnl, 2) if self.pnl is not None else None,
+            "stop_loss_price": round(self.stop_loss_price, 2) if self.stop_loss_price is not None else None,
+            "exit_type": self.exit_type,
         }
 
 
@@ -185,12 +190,38 @@ def _run_one(name: str, label: str, description: str, strategy: Strategy,
     entry_cash = initial
     moon_cache = moon_cache if moon_cache is not None else {}
 
+    # Stop-loss manager: tighter config for intraday, standard for daily.
+    sl_config = intraday_config() if strategy.intraday else default_config()
+    sl_manager = StopLossManager(sl_config, label=label)
+
     fee = 1.0 + fee_bps / 10000.0
     history: list[float] = []
     last_snapshot = None
     for a, price, bars in _executions(strategy, prices, astro_by_day, groups, moon_cache):
         last_snapshot = a
         history.append(price)
+
+        # --- Stop-loss check at the execution price (before strategy) ---
+        if position and sl_manager.active:
+            sl_exit, sl_reason = sl_manager.on_bar(price, a, history)
+            if sl_exit:
+                cash = shares * price / fee
+                shares = 0.0
+                position = False
+                open_trade.exit_date = a.date
+                open_trade.exit_price = price
+                open_trade.return_pct = ((price / open_trade.entry_price) / (fee * fee) - 1.0) * 100.0
+                open_trade.exit_confidence = 0.0
+                open_trade.bars_held = len(equity) - entry_bar_idx
+                open_trade.pnl = cash - entry_cash
+                open_trade.exit_type = "stop_loss"
+                open_trade.reason = sl_reason
+                trades.append(open_trade)
+                open_trade = None
+                sl_manager.on_sell()
+                signals_out.append({"date": a.date.date().isoformat(), "action": "SELL",
+                                    "confidence": 0.0, "reason": sl_reason})
+
         sig = strategy.on_day(a, price, history)
 
         if sig.action == Action.BUY and not position:
@@ -201,6 +232,8 @@ def _run_one(name: str, label: str, description: str, strategy: Strategy,
             entry_bar_idx = len(equity)
             open_trade = Trade(a.date, None, price, None, None, sig.reason,
                                timeframe=timeframe, entry_confidence=sig.confidence)
+            sl_manager.on_buy(price, a, history)
+            open_trade.stop_loss_price = sl_manager.current_sl()
             signals_out.append({"date": a.date.date().isoformat(), "action": "BUY",
                                 "confidence": sig.confidence, "reason": sig.reason})
         elif sig.action == Action.SELL and position:
@@ -213,12 +246,33 @@ def _run_one(name: str, label: str, description: str, strategy: Strategy,
             open_trade.exit_confidence = sig.confidence
             open_trade.bars_held = len(equity) - entry_bar_idx
             open_trade.pnl = cash - entry_cash
+            open_trade.exit_type = "strategy"
             trades.append(open_trade)
             open_trade = None
+            sl_manager.on_sell()
             signals_out.append({"date": a.date.date().isoformat(), "action": "SELL",
                                 "confidence": sig.confidence, "reason": sig.reason})
 
-        for bar in bars:
+        # --- Equity loop with SL checks on remaining bars ---
+        for i, bar in enumerate(bars):
+            # bars[0] was the execution price (already checked above).
+            if i > 0 and position and sl_manager.active:
+                sl_exit, sl_reason = sl_manager.on_bar(bar["close"], a, history)
+                if sl_exit:
+                    cash = shares * bar["close"] / fee
+                    shares = 0.0
+                    position = False
+                    open_trade.exit_date = a.date
+                    open_trade.exit_price = bar["close"]
+                    open_trade.return_pct = ((bar["close"] / open_trade.entry_price) / (fee * fee) - 1.0) * 100.0
+                    open_trade.exit_confidence = 0.0
+                    open_trade.bars_held = len(equity) - entry_bar_idx
+                    open_trade.pnl = cash - entry_cash
+                    open_trade.exit_type = "stop_loss"
+                    open_trade.reason = sl_reason
+                    trades.append(open_trade)
+                    open_trade = None
+                    sl_manager.on_sell()
             value = cash + shares * bar["close"]
             equity.append({
                 "date": a.date.date().isoformat(),
@@ -234,6 +288,7 @@ def _run_one(name: str, label: str, description: str, strategy: Strategy,
         open_trade.return_pct = ((last_price / open_trade.entry_price) / (fee * fee) - 1.0) * 100.0
         open_trade.bars_held = len(equity) - entry_bar_idx
         open_trade.pnl = (cash + shares * last_price) - entry_cash
+        open_trade.exit_type = "end_of_data"
         trades.append(open_trade)
 
     return StrategyResult(
@@ -276,6 +331,10 @@ def _combined_result(strategies: list[Strategy], results: list[StrategyResult],
     moon_cache = moon_cache if moon_cache is not None else {}
     clones = [_clone(s) for s in strategies]
 
+    # Stop-loss manager for the combined vote position.
+    sl_config = default_config()
+    sl_manager = StopLossManager(sl_config, label="Combined")
+
     for day_date, bars in groups:
         a = astro_by_day[day_date]
         first_price = bars[0]["close"]
@@ -284,6 +343,28 @@ def _combined_result(strategies: list[Strategy], results: list[StrategyResult],
             moon_cache[first_dt] = compute_moon_day(first_dt)
         moon_a = moon_cache[first_dt]
         history.append(first_price)
+
+        # --- Stop-loss check at the execution price (before vote) ---
+        if position and sl_manager.active:
+            sl_exit, sl_reason = sl_manager.on_bar(first_price, a, history)
+            if sl_exit:
+                cash = shares * first_price / fee
+                shares = 0.0
+                position = False
+                open_trade.exit_date = a.date
+                open_trade.exit_price = first_price
+                open_trade.return_pct = ((first_price / open_trade.entry_price) / (fee * fee) - 1.0) * 100.0
+                open_trade.exit_confidence = 0.0
+                open_trade.bars_held = len(equity) - entry_bar_idx
+                open_trade.pnl = cash - entry_cash
+                open_trade.exit_type = "stop_loss"
+                open_trade.reason = sl_reason
+                trades.append(open_trade)
+                open_trade = None
+                sl_manager.on_sell()
+                signals_out.append({"date": day_date.isoformat(), "action": "SELL",
+                                    "confidence": 0.0, "reason": sl_reason})
+
         # Confidence-weighted vote across all strategies (fresh clones so
         # the per-strategy runs keep their state).
         score = 0.0
@@ -308,6 +389,8 @@ def _combined_result(strategies: list[Strategy], results: list[StrategyResult],
             open_trade = Trade(a.date, None, first_price, None, None,
                                "Combined vote: " + "; ".join(notes),
                                timeframe=timeframe, entry_confidence=round(score, 2))
+            sl_manager.on_buy(first_price, a, history)
+            open_trade.stop_loss_price = sl_manager.current_sl()
             signals_out.append({"date": day_date.isoformat(), "action": "BUY",
                                 "confidence": round(score, 2), "reason": "Combined vote: " + "; ".join(notes)})
         elif score <= -1.5 and position:
@@ -320,12 +403,32 @@ def _combined_result(strategies: list[Strategy], results: list[StrategyResult],
             open_trade.exit_confidence = round(abs(score), 2)
             open_trade.bars_held = len(equity) - entry_bar_idx
             open_trade.pnl = cash - entry_cash
+            open_trade.exit_type = "strategy"
             trades.append(open_trade)
             open_trade = None
+            sl_manager.on_sell()
             signals_out.append({"date": day_date.isoformat(), "action": "SELL",
                                 "confidence": round(abs(score), 2), "reason": "Combined vote: " + "; ".join(notes)})
 
-        for bar in bars:
+        # --- Equity loop with SL checks on remaining bars ---
+        for i, bar in enumerate(bars):
+            if i > 0 and position and sl_manager.active:
+                sl_exit, sl_reason = sl_manager.on_bar(bar["close"], a, history)
+                if sl_exit:
+                    cash = shares * bar["close"] / fee
+                    shares = 0.0
+                    position = False
+                    open_trade.exit_date = a.date
+                    open_trade.exit_price = bar["close"]
+                    open_trade.return_pct = ((bar["close"] / open_trade.entry_price) / (fee * fee) - 1.0) * 100.0
+                    open_trade.exit_confidence = 0.0
+                    open_trade.bars_held = len(equity) - entry_bar_idx
+                    open_trade.pnl = cash - entry_cash
+                    open_trade.exit_type = "stop_loss"
+                    open_trade.reason = sl_reason
+                    trades.append(open_trade)
+                    open_trade = None
+                    sl_manager.on_sell()
             value = cash + shares * bar["close"]
             equity.append({
                 "date": day_date.isoformat(),
@@ -340,6 +443,7 @@ def _combined_result(strategies: list[Strategy], results: list[StrategyResult],
         open_trade.return_pct = ((last_price / open_trade.entry_price) / (fee * fee) - 1.0) * 100.0
         open_trade.bars_held = len(equity) - entry_bar_idx
         open_trade.pnl = (cash + shares * last_price) - entry_cash
+        open_trade.exit_type = "end_of_data"
         trades.append(open_trade)
 
     return StrategyResult(
@@ -370,11 +474,16 @@ def run_backtest(
     fee_bps: float = 10.0,
     bars_per_year: int | None = None,
     timeframe: str = "1d",
+    stop_loss_config: StopLossConfig | None = None,
 ) -> BacktestReport:
     """Run every strategy (and the combined vote) over price data.
 
     Works on daily or intraday bars: astrological snapshots are computed
     once per calendar day and signals execute at that day's first bar.
+
+    stop_loss_config: optional StopLossConfig to override the default
+    per-strategy SL settings.  By default, intraday strategies use
+    intraday_config() and day-driven strategies use default_config().
     """
     strategies = strategies or default_strategies()
     if bars_per_year is None:
