@@ -679,8 +679,11 @@ function draw() {
   const view = $("view").value;
   const s = rep.combined.name === selected ? rep.combined : rep.strategies.find(x => x.name === selected);
   const series = (s ? s.equity : rep.combined.equity).map(p => p.value);
-  const prices = rep.strategies[0].equity.map(p => p.price);
+  const eq0 = rep.strategies[0].equity;
+  const prices = eq0.map(p => p.price);
+  const dates = eq0.map(p => p.date);
   const n = prices.length;
+  if (n === 0) { $(\"status\").textContent = \"backtest returned no data\"; return; }
   const x = i => PAD.l + (W - PAD.l - PAD.r) * (i / Math.max(n - 1, 1));
   const yv = v => {
     const lo = Math.min(...series), hi = Math.max(...series);
@@ -750,15 +753,17 @@ function draw() {
 
   // X axis date labels.
   ctx.textAlign = "center";
-  for (let k = 0; k <= 5; k++) {
-    const i = Math.round(n * k / 5);
-    ctx.fillText(prices[i].date ? prices[i].date.slice(0, 7) : "", x(i), H - 8);
+  for (let k = 0; k < 5; k++) {
+    const i = Math.min(n - 1, Math.round(n * k / 4));
+    ctx.fillText(dates[i] ? dates[i].slice(0, 7) : "", x(i), H - 8);
   }
 }
 
 function dateIndex(iso) {
   if (!DATA || !iso) return null;
-  const start = DATA.report.strategies[0].equity[0].date;
+  const eq = DATA.report.strategies[0].equity;
+  if (!eq || eq.length === 0) return null;
+  const start = eq[0].date;
   const d = new Date(iso);
   const s = new Date(start);
   return Math.round((d - s) / 86400000);
