@@ -240,6 +240,14 @@ def _run_one(name: str, label: str, description: str, strategy: Strategy,
     history: list[float] = []
     vwap_history: list[float] = []
     last_snapshot = None
+    # Tell the strategy how many executions it will see (used by Buy &
+    # Hold to detect the last bar). Day-driven strategies see one call
+    # per calendar day; intraday strategies see one call per bar.
+    _total_executions = len(groups) if not strategy.intraday else len(prices)
+    strategy.state["total_bars"] = _total_executions
+    # Deactivate stop-loss for strategies that opt out (e.g. Buy & Hold).
+    if not getattr(strategy, "use_stop_loss", True):
+        sl_manager.active = False
     for a, price, bars, bar_vwap in _executions(strategy, prices, astro_by_day, groups, moon_cache):
         last_snapshot = a
         history.append(price)
