@@ -666,15 +666,22 @@ def live_direction(
     per_strategy: list[dict] = []
     for strat in strategies:
         history: list[float] = []
+        vwap_history: list[float] = []
         last_sig: Signal | None = None
         # Track the strategy's *position state* (long/flat) rather than its
         # last edge signal. Strategies emit BUY/SELL only on transitions, so
         # the last signal is often HOLD even while the strategy is long.
         in_market = False
-        for a, price, _bars in _executions(strat, prices, astro_by_day,
-                                           groups, moon_cache):
+        for a, price, _bars, bar_vwap in _executions(strat, prices, astro_by_day,
+                                                     groups, moon_cache):
             history.append(price)
-            last_sig = strat.on_day(a, price, history)
+            vwap_history.append(bar_vwap)
+            if _accepts_vwap(strat):
+                last_sig = strat.on_day(a, price, history,
+                                        vwap=bar_vwap,
+                                        vwap_history=vwap_history)
+            else:
+                last_sig = strat.on_day(a, price, history)
             if last_sig.action == Action.BUY:
                 in_market = True
             elif last_sig.action == Action.SELL:
