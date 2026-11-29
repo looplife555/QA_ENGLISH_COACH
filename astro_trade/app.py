@@ -20,7 +20,7 @@ from .data import DATASETS, get_dataset, load_csv, synthetic_series, synthetic_s
 from .engine import run_backtest, live_direction
 from .ephemeris import compute_day, next_events
 from .live import (fetch_panchang, panchang_summary, live_dataset_choices,
-                   fetch_live_series, fetch_binance_klines, LIVE_COINS,
+                   fetch_live_series, fetch_live_price, fetch_binance_klines, LIVE_COINS,
                    fetch_historical_series)
 from .panchang import muhurta_timings
 from .strategies import default_strategies
