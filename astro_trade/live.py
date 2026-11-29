@@ -12,15 +12,27 @@ Multiple free, public, no-key sources for real market data:
 
 - **OKX public market data** (`www.okx.com/api/v5`) - real OHLCV klines
   for major pairs. No key required for public market data endpoints.
-  Third fallback source.
+
+- **Kraken** (`api.kraken.com/0/public/OHLC`) - real OHLCV klines for
+  BTC, ETH, SOL and more. No key required for public market data.
+
+- **Coinbase Exchange** (`api.exchange.coinbase.com/candles`) - real
+  OHLCV candles for major USD pairs. No key required for public data.
+
+- **CoinLore** (`api.coinlore.net/api/historical`) - historical price
+  data for thousands of coins. Free, no signup.
+
+- **Coinpaprika** (`api.coinpaprika.com/v1`) - OHLCV historical data
+  for 25,000+ coins. Free, no key for basic endpoints.
 
 - **Nitya Panchangam** (`nityapanchangam.com`) for the daily Hindu
   Panchang - tithi, nakshatra, yoga, karana, sunrise/sunset, muhurta
   (rahu kalam, yamagandam, etc.) and the Sun/Moon longitudes for any
   date and city. Free, no signup, CC-BY (attribution required).
 
-All price fetchers try the sources in order (Binance → CoinGecko →
-OKX → synthetic) and degrade gracefully: if every network source is
+All price fetchers try the sources in order
+(Binance → CoinGecko → OKX → Kraken → Coinbase → CoinLore →
+Coinpaprika → synthetic) and degrade gracefully: if every network source is
 unavailable, the seeded synthetic series is returned so the app never
 hard-fails.
 
@@ -55,6 +67,24 @@ OKX_BARS = {"1d": "1D", "4h": "4H", "1h": "1H"}
 # Maps AstroTrade timeframe keys to CoinGecko days parameter.
 COINGECKO_DAYS = {"1d": 1, "4h": 7, "1h": 30}
 
+# Kraken public market data.
+KRAKEN_BASE = "https://api.kraken.com/0/public/OHLC"
+
+# Coinbase Exchange public candles.
+COINBASE_BASE = "https://api.exchange.coinbase.com/candles"
+
+# CoinLore historical prices.
+COINLORE_BASE = "https://api.coinlore.net/api/historical"
+
+# Coinpaprika historical OHLCV.
+COINPAPRIKA_BASE = "https://api.coinpaprika.com/v1"
+
+# Maps AstroTrade timeframe keys to Kraken OHLC interval (minutes).
+KRAKEN_INTERVALS = {"1d": 1440, "4h": 240, "1h": 60}
+
+# Maps AstroTrade timeframe keys to Coinbase candle granularity (seconds).
+COINBASE_GRANULARITY = {"1d": 86400, "4h": 14400, "1h": 3600}
+
 # ---------------------------------------------------------------------------
 # Live coin registry
 # ---------------------------------------------------------------------------
@@ -64,53 +94,67 @@ COINGECKO_DAYS = {"1d": 1, "4h": 7, "1h": 30}
 LIVE_COINS: dict[str, dict] = {
     "btc_live": {
         "symbol": "BTCUSDT", "okx_symbol": "BTC-USDT", "name": "BTC/USDT",
-        "coingecko_id": "bitcoin", "default_price": 90_000.0,
+        "coingecko_id": "bitcoin", "kraken": "XBTUSD", "coinbase": "BTC-USD",
+        "coinlore": "1", "coinpaprika": "btc-bitcoin", "default_price": 90_000.0,
     },
     "eth_live": {
         "symbol": "ETHUSDT", "okx_symbol": "ETH-USDT", "name": "ETH/USDT",
-        "coingecko_id": "ethereum", "default_price": 3_000.0,
+        "coingecko_id": "ethereum", "kraken": "ETHUSD", "coinbase": "ETH-USD",
+        "coinlore": "2", "coinpaprika": "eth-ethereum", "default_price": 3_000.0,
     },
     "sol_live": {
         "symbol": "SOLUSDT", "okx_symbol": "SOL-USDT", "name": "SOL/USDT",
-        "coingecko_id": "solana", "default_price": 180.0,
+        "coingecko_id": "solana", "kraken": "SOLUSD", "coinbase": "SOL-USD",
+        "coinlore": "332", "coinpaprika": "sol-solana", "default_price": 180.0,
     },
     "bnb_live": {
         "symbol": "BNBUSDT", "okx_symbol": "BNB-USDT", "name": "BNB/USDT",
-        "coingecko_id": "binancecoin", "default_price": 600.0,
+        "coingecko_id": "binancecoin", "kraken": "BNBUSD", "coinbase": "BNB-USD",
+        "coinlore": "900", "coinpaprika": "bnb-binance-coin", "default_price": 600.0,
     },
     "xrp_live": {
         "symbol": "XRPUSDT", "okx_symbol": "XRP-USDT", "name": "XRP/USDT",
-        "coingecko_id": "ripple", "default_price": 0.60,
+        "coingecko_id": "ripple", "kraken": "XRPUSD", "coinbase": "XRP-USD",
+        "coinlore": "4", "coinpaprika": "xrp-xrp", "default_price": 0.60,
     },
     "ada_live": {
         "symbol": "ADAUSDT", "okx_symbol": "ADA-USDT", "name": "ADA/USDT",
-        "coingecko_id": "cardano", "default_price": 0.50,
+        "coingecko_id": "cardano", "kraken": "ADAUSD", "coinbase": "ADA-USD",
+        "coinlore": "80", "coinpaprika": "ada-cardano", "default_price": 0.50,
     },
     "doge_live": {
         "symbol": "DOGEUSDT", "okx_symbol": "DOGE-USDT", "name": "DOGE/USDT",
-        "coingecko_id": "dogecoin", "default_price": 0.15,
+        "coingecko_id": "dogecoin", "kraken": "DOGEUSD", "coinbase": "DOGE-USD",
+        "coinlore": "6", "coinpaprika": "doge-dogecoin", "default_price": 0.15,
     },
     "avax_live": {
         "symbol": "AVAXUSDT", "okx_symbol": "AVAX-USDT", "name": "AVAX/USDT",
-        "coingecko_id": "avalanche-2", "default_price": 35.0,
+        "coingecko_id": "avalanche-2", "kraken": "AVAXUSD", "coinbase": "AVAX-USD",
+        "coinlore": "3306", "coinpaprika": "avax-avalanche-2", "default_price": 35.0,
     },
     "dot_live": {
         "symbol": "DOTUSDT", "okx_symbol": "DOT-USDT", "name": "DOT/USDT",
-        "coingecko_id": "polkadot", "default_price": 7.0,
+        "coingecko_id": "polkadot", "kraken": "DOTUSD", "coinbase": "DOT-USD",
+        "coinlore": "243", "coinpaprika": "dot-polkadot", "default_price": 7.0,
     },
     "link_live": {
         "symbol": "LINKUSDT", "okx_symbol": "LINK-USDT", "name": "LINK/USDT",
-        "coingecko_id": "chainlink", "default_price": 14.0,
+        "coingecko_id": "chainlink", "kraken": "LINKUSD", "coinbase": "LINK-USD",
+        "coinlore": "770", "coinpaprika": "link-chainlink", "default_price": 14.0,
     },
     "matic_live": {
         "symbol": "MATICUSDT", "okx_symbol": "MATIC-USDT", "name": "MATIC/USDT",
-        "coingecko_id": "matic-network", "default_price": 0.70,
+        "coingecko_id": "matic-network", "kraken": "MATICUSD", "coinbase": "MATIC-USD",
+        "coinlore": "3313", "coinpaprika": "matic-polygon", "default_price": 0.70,
     },
     "ltc_live": {
         "symbol": "LTCUSDT", "okx_symbol": "LTC-USDT", "name": "LTC/USDT",
-        "coingecko_id": "litecoin", "default_price": 80.0,
+        "coingecko_id": "litecoin", "kraken": "LTCUSD", "coinbase": "LTC-USD",
+        "coinlore": "5", "coinpaprika": "ltc-litecoin", "default_price": 80.0,
     },
 }
+
+
 
 
 # ---------------------------------------------------------------------------
@@ -265,6 +309,172 @@ def fetch_okx_klines(okx_symbol: str = "BTC-USDT", tf: str = "1d",
 
 
 # ---------------------------------------------------------------------------
+# Source 4: Kraken
+# ---------------------------------------------------------------------------
+def fetch_kraken_klines(pair: str = "XBTUSD", tf: str = "1d",
+                        days: int = 365) -> list[dict] | None:
+    """Fetch real OHLCV klines from Kraken public market data.
+
+    Kraken OHLC endpoint returns {"error":[], "result": {pair: [[ts,o,h,l,c,...], ...]}}
+    where ts is in seconds. The last element is the most recent partial bar.
+    Returns sorted points or None on failure.
+    """
+    if tf not in KRAKEN_INTERVALS:
+        return None
+    interval = KRAKEN_INTERVALS[tf]
+    # Kraken returns up to 720 bars per request.
+    limit = min(days * len(TIMEFRAMES[tf]["hours"]), 720)
+    if limit < 2:
+        limit = 2
+    url = f"{KRAKEN_BASE}?pair={pair}&interval={interval}"
+    raw = _get_json(url)
+    if not raw or not isinstance(raw, dict):
+        return None
+    errors = raw.get("error")
+    if errors:
+        return None
+    result = raw.get("result")
+    if not result or not isinstance(result, dict):
+        return None
+    # result keys are the pair name; take the first value.
+    data = next(iter(result.values()), None)
+    if not data or not isinstance(data, list):
+        return None
+
+    points: list[dict] = []
+    for k in data:
+        try:
+            ts = float(k[0])
+            close = float(k[4])
+            date = datetime.fromtimestamp(ts, tz=timezone.utc)
+        except (ValueError, IndexError, TypeError):
+            continue
+        if close > 0:
+            points.append({"date": date, "close": close})
+    points.sort(key=lambda p: p["date"])
+    # Drop the last (incomplete) bar if it's very recent.
+    if points and (datetime.now(timezone.utc) - points[-1]["date"]).total_seconds() < interval:
+        points.pop()
+    return points or None
+
+
+# ---------------------------------------------------------------------------
+# Source 5: Coinbase
+# ---------------------------------------------------------------------------
+def fetch_coinbase_klines(product: str = "BTC-USD", tf: str = "1d",
+                          days: int = 365) -> list[dict] | None:
+    """Fetch real OHLCV candles from Coinbase Exchange public API.
+
+    Coinbase returns [[time, low, high, open, close, volume], ...] where
+    time is in seconds, newest first, max 300 candles.
+    Returns sorted ascending points or None on failure.
+    """
+    if tf not in COINBASE_GRANULARITY:
+        return None
+    granularity = COINBASE_GRANULARITY[tf]
+    limit = min(days * len(TIMEFRAMES[tf]["hours"]), 300)
+    if limit < 2:
+        limit = 2
+    url = f"{COINBASE_BASE}/{product}/{granularity}"
+    raw = _get_json(url)
+    if not raw or not isinstance(raw, list):
+        return None
+
+    points: list[dict] = []
+    for k in raw:
+        try:
+            ts = float(k[0])
+            close = float(k[4])
+            date = datetime.fromtimestamp(ts, tz=timezone.utc)
+        except (ValueError, IndexError, TypeError):
+            continue
+        if close > 0:
+            points.append({"date": date, "close": close})
+    points.sort(key=lambda p: p["date"])
+    return points or None
+
+
+# ---------------------------------------------------------------------------
+# Source 6: CoinLore
+# ---------------------------------------------------------------------------
+def fetch_coinlore_klines(coin_id: str = "1", tf: str = "1d",
+                          days: int = 365) -> list[dict] | None:
+    """Fetch historical prices from CoinLore's free API.
+
+    CoinLore historical endpoint: /api/historical?id=X&start=UNIX_TS&limit=N
+    Returns {"status":"success","data":[{"date":"YYYY-MM-DD","price":"X"},...]}.
+    Only supports daily granularity. For 4h/1h we return None (caller
+    falls back to another source).
+    """
+    if tf != "1d":
+        return None
+    limit = min(days, 365)
+    if limit < 2:
+        limit = 2
+    end_s = int(datetime.now(timezone.utc).timestamp())
+    start_s = end_s - limit * 86400
+    url = f"{COINLORE_BASE}?id={coin_id}&start={start_s}&limit={limit}"
+    raw = _get_json(url)
+    if not raw or not isinstance(raw, dict):
+        return None
+    if raw.get("status") != "success":
+        return None
+    data = raw.get("data")
+    if not data or not isinstance(data, list):
+        return None
+
+    points: list[dict] = []
+    for entry in data:
+        date_str = entry.get("date")
+        price_str = entry.get("price")
+        try:
+            date = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+            price = float(price_str)
+        except (ValueError, TypeError, AttributeError):
+            continue
+        if price > 0:
+            points.append({"date": date, "close": price})
+    points.sort(key=lambda p: p["date"])
+    return points or None
+
+
+# ---------------------------------------------------------------------------
+# Source 7: Coinpaprika
+# ---------------------------------------------------------------------------
+def fetch_coinpaprika_klines(coin_id: str = "btc-bitcoin", tf: str = "1d",
+                             days: int = 365) -> list[dict] | None:
+    """Fetch historical OHLCV from Coinpaprika's free API.
+
+    Endpoint: /v1/coins/{id}/ohlcv/historical?interval=1d&limit=N
+    Returns [{"timestamp":"...","price":X,"volume":Y,...}, ...].
+    Only supports daily granularity. For 4h/1h we return None.
+    """
+    if tf != "1d":
+        return None
+    limit = min(days, 365)
+    if limit < 2:
+        limit = 2
+    url = f"{COINPAPRIKA_BASE}/coins/{coin_id}/ohlcv/historical?interval=1d&limit={limit}"
+    raw = _get_json(url)
+    if not raw or not isinstance(raw, list):
+        return None
+
+    points: list[dict] = []
+    for entry in raw:
+        ts = entry.get("timestamp")
+        price = entry.get("price")
+        try:
+            date = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+            price = float(price)
+        except (ValueError, TypeError, AttributeError):
+            continue
+        if price > 0:
+            points.append({"date": date, "close": price})
+    points.sort(key=lambda p: p["date"])
+    return points or None
+
+
+# ---------------------------------------------------------------------------
 # Combined fetcher with fallback chain
 # ---------------------------------------------------------------------------
 def fetch_live_series(dataset_id: str, tf: str = "1d",
@@ -294,7 +504,27 @@ def fetch_live_series(dataset_id: str, tf: str = "1d",
     if live:
         return live
 
-    # 4. Synthetic fallback
+    # 4. Kraken
+    live = fetch_kraken_klines(pair=coin["kraken"], tf=tf, days=days)
+    if live:
+        return live
+
+    # 5. Coinbase
+    live = fetch_coinbase_klines(product=coin["coinbase"], tf=tf, days=days)
+    if live:
+        return live
+
+    # 6. CoinLore
+    live = fetch_coinlore_klines(coin_id=coin["coinlore"], tf=tf, days=days)
+    if live:
+        return live
+
+    # 7. Coinpaprika
+    live = fetch_coinpaprika_klines(coin_id=coin["coinpaprika"], tf=tf, days=days)
+    if live:
+        return live
+
+    # 8. Synthetic fallback
     return synthetic_series_tf(
         tf, days=days, start_price=coin["default_price"],
         vol_annual=0.70, seed=seed)
@@ -365,7 +595,7 @@ def live_dataset_choices() -> list[dict]:
     source.
     """
     return [
-        {"id": key, "name": f"{coin['name']} live (Binance/CG/OKX, no key)"}
+        {"id": key, "name": f"{coin['name']} live (7 sources, no key)"}
         for key, coin in LIVE_COINS.items()
     ]
 
