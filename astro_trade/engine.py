@@ -432,6 +432,7 @@ def _combined_result(strategies: list[Strategy], results: list[StrategyResult],
     entry_bar_idx = -1
     entry_cash = initial
     history: list[float] = []
+    vwap_history: list[float] = []
     moon_cache = moon_cache if moon_cache is not None else {}
     clones = [_clone(s) for s in strategies]
 
@@ -447,6 +448,8 @@ def _combined_result(strategies: list[Strategy], results: list[StrategyResult],
             moon_cache[first_dt] = compute_moon_day(first_dt)
         moon_a = moon_cache[first_dt]
         history.append(first_price)
+        day_vwap = bars[0].get("vwap", first_price)
+        vwap_history.append(day_vwap)
 
         # --- Stop-loss check at the execution price (before vote) ---
         if position and sl_manager.active:
@@ -474,10 +477,16 @@ def _combined_result(strategies: list[Strategy], results: list[StrategyResult],
         score = 0.0
         notes: list[str] = []
         for strat in clones:
-            snap = moon_a if strat.intraday else a
+            # Intraday strategies with full_ephemeris need the full snapshot;
+            # others get the lightweight Moon-only snapshot.
+            if strat.intraday and not strat.full_ephemeris:
+                snap = moon_a
+            else:
+                snap = a
             bar_vwap_cv = bars[0].get("vwap", first_price)
             if _accepts_vwap(strat):
-                sig = strat.on_day(snap, first_price, history, vwap=bar_vwap_cv)
+                sig = strat.on_day(snap, first_price, history,
+                                    vwap=bar_vwap_cv, vwap_history=vwap_history)
             else:
                 sig = strat.on_day(snap, first_price, history)
             if sig.action == Action.BUY:
