@@ -18,6 +18,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 
 from .data import DATASETS, get_dataset, load_csv, synthetic_series, synthetic_series_tf, TIMEFRAMES
 from .engine import run_backtest, live_direction
+from .data_cache import get_cached, store_cached, is_cached, cache_info, list_cache, clear_cache
 from .stoploss import StopLossManager, default_config, intraday_config, assess_astro_risk
 from .ephemeris import compute_day, next_events
 from .live import (fetch_panchang, panchang_summary, live_dataset_choices,
@@ -111,57 +112,99 @@ def api_backtest(dataset: str = "btc", fee: float = 10.0,
     if start:
         try:
             start_dt = datetime.fromisoformat(start)
+            if start_dt.tzinfo is None:
+                start_dt = start_dt.replace(tzinfo=timezone.utc)
         except ValueError:
             return JSONResponse({"error": "Bad start date format, use ISO (YYYY-MM-DD)"}, status_code=400)
     if end:
         try:
             end_dt = datetime.fromisoformat(end)
+            if end_dt.tzinfo is None:
+                end_dt = end_dt.replace(tzinfo=timezone.utc)
         except ValueError:
             return JSONResponse({"error": "Bad end date format, use ISO (YYYY-MM-DD)"}, status_code=400)
 
-    if mode == "historical":
-        if dataset in LIVE_COINS:
-            if start_dt is None:
-                start_dt = datetime.now(timezone.utc) - timedelta(days=90)
-            if end_dt is None:
-                end_dt = datetime.now(timezone.utc)
-            prices = fetch_historical_series(dataset, tf, start_dt, end_dt)
-        elif dataset in DATASETS:
-            cfg = DATASETS[dataset]
-            prices = synthetic_series_tf(tf, days=cfg.get("days", 1460),
-                                         start_price=cfg["start_price"],
-                                         vol_annual=cfg["vol"], seed=cfg["seed"])
-        elif dataset in _uploads:
-            prices = _uploads[dataset]
-        else:
-            return JSONResponse({"error": f"Unknown dataset {dataset!r}"}, status_code=400)
-    else:  # live mode
-        if dataset in DATASETS or dataset in LIVE_COINS:
-            if dataset in DATASETS:
+    # Cache key for this dataset + timeframe + date range.
+    cache_start = start.split("T")[0] if start else None
+    cache_end = end.split("T")[0] if end else None
+
+    # Check the local cache first — if data was fetched before for this
+    # exact dataset + timeframe + date range, load it instead of
+    # re-fetching from the API.
+    cached_prices = get_cached(dataset, tf, cache_start, cache_end)
+    cache_source = None
+    if cached_prices:
+        prices = cached_prices
+        cache_source = "cache"
+        # Apply date filtering to the cached data (same as fresh fetch).
+        if start_dt is not None or end_dt is not None:
+            filtered: list[dict] = []
+            for p in prices:
+                pd = p["date"]
+                if pd.tzinfo is None:
+                    pd = pd.replace(tzinfo=timezone.utc)
+                if start_dt is not None and pd < start_dt:
+                    continue
+                if end_dt is not None and pd > end_dt:
+                    continue
+                filtered.append(p)
+            prices = filtered
+    else:
+        # No cache — fetch from the API/source, then store to cache.
+        if mode == "historical":
+            if dataset in LIVE_COINS:
+                if start_dt is None:
+                    start_dt = datetime.now(timezone.utc) - timedelta(days=90)
+                if end_dt is None:
+                    end_dt = datetime.now(timezone.utc)
+                prices = fetch_historical_series(dataset, tf, start_dt, end_dt)
+            elif dataset in DATASETS:
                 cfg = DATASETS[dataset]
                 prices = synthetic_series_tf(tf, days=cfg.get("days", 1460),
                                              start_price=cfg["start_price"],
                                              vol_annual=cfg["vol"], seed=cfg["seed"])
+            elif dataset in _uploads:
+                prices = _uploads[dataset]
             else:
-                prices = fetch_live_series(dataset, tf=tf, days=365)
-        elif dataset in _uploads:
-            prices = _uploads[dataset]
-        else:
-            return JSONResponse({"error": f"Unknown dataset {dataset!r}"}, status_code=400)
+                return JSONResponse({"error": f"Unknown dataset {dataset!r}"}, status_code=400)
+        else:  # live mode
+            if dataset in DATASETS or dataset in LIVE_COINS:
+                if dataset in DATASETS:
+                    cfg = DATASETS[dataset]
+                    prices = synthetic_series_tf(tf, days=cfg.get("days", 1460),
+                                                 start_price=cfg["start_price"],
+                                                 vol_annual=cfg["vol"], seed=cfg["seed"])
+                else:
+                    prices = fetch_live_series(dataset, tf=tf, days=365)
+            elif dataset in _uploads:
+                prices = _uploads[dataset]
+            else:
+                return JSONResponse({"error": f"Unknown dataset {dataset!r}"}, status_code=400)
 
     # Apply date-range filtering to ALL dataset types (synthetic, live,
     # uploaded).  This lets users test any sub-period of a multi-year
     # dataset, and prevents "future" trades from appearing when the
     # synthetic series spans years ahead.
-    if start_dt is not None or end_dt is not None:
-        filtered: list[dict] = []
-        for p in prices:
-            if start_dt is not None and p["date"] < start_dt:
-                continue
-            if end_dt is not None and p["date"] > end_dt:
-                continue
-            filtered.append(p)
-        prices = filtered
+    if cache_source is None:
+        # Only filter and cache if we did a fresh fetch (not from cache).
+        if start_dt is not None or end_dt is not None:
+            filtered: list[dict] = []
+            for p in prices:
+                pd = p["date"]
+                if pd.tzinfo is None:
+                    pd = pd.replace(tzinfo=timezone.utc)
+                if start_dt is not None and pd < start_dt:
+                    continue
+                if end_dt is not None and pd > end_dt:
+                    continue
+                filtered.append(p)
+            prices = filtered
+        # Store the fetched data to the local cache so future runs with
+        # different strategies reuse it without re-fetching.
+        if prices and len(prices) > 1:
+            src_name = "synthetic" if dataset in DATASETS else (
+                "live" if dataset in LIVE_COINS else "uploaded")
+            store_cached(dataset, tf, cache_start, cache_end, prices, src_name)
 
     # Fresh strategies for every run (they are stateful).
     strategies = default_strategies()
@@ -197,6 +240,7 @@ def api_backtest(dataset: str = "btc", fee: float = 10.0,
         "timeframe": tf,
         "report": report.to_dict(),
         "overlay": {"moon_phases": overlay, "mercury_retro": merc_retro},
+        "cache": cache_info(dataset, tf, cache_start, cache_end),
     }
 
 
@@ -579,6 +623,26 @@ def api_direction(dataset: str = "btc_live", tf: str = "1d",
     return result
 
 
+
+
+@app.get("/api/cache")
+def api_cache_list():
+    """List all cached backtest data entries."""
+    return {"entries": list_cache(), "count": len(list_cache())}
+
+
+@app.get("/api/cache/info")
+def api_cache_info(dataset: str, tf: str, start: str = None, end: str = None):
+    """Return metadata for a specific cache entry."""
+    return cache_info(dataset, tf, start.split("T")[0] if start else None,
+                      end.split("T")[0] if end else None)
+
+
+@app.post("/api/cache/clear")
+def api_cache_clear():
+    """Clear all cached backtest data."""
+    count = clear_cache()
+    return {"cleared": count}
 @app.get("/", response_class=HTMLResponse)
 def index():
     return HTMLResponse(HTML_PAGE)

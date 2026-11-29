@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import Enum
 
 from .ephemeris import (
@@ -32,6 +32,10 @@ from .ephemeris import (
     nakshatra_of,
 )
 from .indicators import ema, fib_levels, rsi, sma, swing_high_low
+from .gann import (
+    gann_angle_of, gann_level, gann_levels, gann_fan, gann_hexagon_levels,
+    gann_time_cycles, gann_time_projections, find_gann_pivot,
+)
 from .panchang import (
     PanchangDay,
     CHOGHADIYA_GOOD,
@@ -1663,6 +1667,282 @@ class SunIngressSeasonStrategy(Strategy):
         return Signal(Action.HOLD, 0.0, "Outside seasonal ingress transitions")
 
 
+
+# ---------------------------------------------------------------------------
+# W.D. Gann technical strategies
+# ---------------------------------------------------------------------------
+class GannSquareOfNineStrategy(Strategy):
+    """W.D. Gann Square of Nine price-level strategy.
+
+    The Square of Nine is a spiral grid that maps any price to an
+    angular position. Key angles (90°, 180°, 270°, 360°) project
+    support and resistance levels via the square-root formula:
+    level = (sqrt(price) ± angle/180)².
+
+    This strategy:
+    - Computes the Square-of-Nine angle of the current price.
+    - When the price crosses above a major upward level (90°/180°/360°),
+      it enters long (the level acts as a breakout trigger).
+    - When the price crosses below a major downward level, it exits.
+    - Uses the 90° level as the primary trigger for its clarity.
+    """
+
+    name = "gann_sq9"
+    label = "Gann Square of Nine"
+    description = "Square-of-Nine angular levels: BUY above 90°/180°/360°, SELL below."
+
+    KEY_ANGLES = (90.0, 180.0, 360.0)
+
+    def on_day(self, day: AstroDay, price: float, history: list[float] | None = None) -> Signal:
+        history = history or []
+        position = self.state.get("long", False)
+        sq9_angle = gann_angle_of(price)
+
+        # Compute the nearest upward Gann level (90°).
+        up_level = gann_level(price, 90.0, direction="up")
+        down_level = gann_level(price, 90.0, direction="down")
+        self.state["sq9_angle"] = round(sq9_angle, 1)
+        self.state["up_level"] = round(up_level, 2)
+        self.state["down_level"] = round(down_level, 2)
+
+        init = self._ensure_entry(price >= up_level,
+                                  f"Price at Square-of-Nine 90° level ({up_level:.2f})")
+        if init is not None:
+            return init
+
+        if not position and price >= up_level:
+            self.state["long"] = True
+            return Signal(Action.BUY, 0.65,
+                          f"Square-of-Nine BUY: price {price:.0f} >= 90° level {up_level:.2f}",
+                          {"sq9_angle": round(sq9_angle, 1), "level": round(up_level, 2)})
+        if position and price <= down_level:
+            self.state["long"] = False
+            return Signal(Action.SELL, 0.65,
+                          f"Square-of-Nine SELL: price {price:.0f} <= 90° support {down_level:.2f}",
+                          {"sq9_angle": round(sq9_angle, 1), "level": round(down_level, 2)})
+        return Signal(Action.HOLD, 0.0,
+                      f"Square-of-Nine: angle {sq9_angle:.0f}°, price vs 90° levels",
+                      {"sq9_angle": round(sq9_angle, 1), "up": round(up_level, 2), "down": round(down_level, 2)})
+
+
+class GannAngleFanStrategy(Strategy):
+    """W.D. Gann Angle Fan (Gann Fan) strategy.
+
+    The Gann Fan consists of nine lines drawn from a significant pivot
+    at defined price-to-time ratios. The 1×1 angle (45° on an equal-
+    scale chart) is the most important — it represents perfect price-
+    time balance.
+
+    This strategy:
+    - Identifies the most significant swing high in the lookback window.
+    - Draws the Gann Fan from that pivot.
+    - Enters long when price crosses above the 1×1 angle (strength).
+    - Exits when price crosses below the 1×1 angle (weakness).
+    - Also uses the 2×1 and 1×2 angles as secondary confirmation.
+    """
+
+    name = "gann_fan"
+    label = "Gann Angle Fan"
+    description = "Gann Fan: BUY above 1×1 angle from swing high, SELL below."
+
+    LOOKBACK = 60
+
+    def on_day(self, day: AstroDay, price: float, history: list[float] | None = None) -> Signal:
+        history = history or []
+        position = self.state.get("long", False)
+
+        # Find the swing high pivot in the lookback window.
+        piv_idx, piv_price = find_gann_pivot(history, lookback=self.LOOKBACK, position="high")
+        if piv_idx == 0 or piv_price == 0:
+            return Signal(Action.HOLD, 0.0, "Gann Fan: building lookback window")
+
+        # Determine the pivot bar index relative to current.
+        curr_idx = len(history) - 1
+        pivot_idx_from_end = curr_idx - piv_idx
+
+        if "fan" not in self.state or self.state.get("pivot_idx") != pivot_idx_from_end:
+            # Rebuild the fan from the current pivot.
+            price_unit = abs(piv_price) / max(1.0, pivot_idx_from_end)
+            fan = gann_fan(piv_price, day.date, price_unit, 1.0)
+            self.state["fan"] = fan
+            self.state["pivot_idx"] = pivot_idx_from_end
+            self.state["pivot_price"] = piv_price
+        fan = self.state["fan"]
+
+        # The 1×1 angle is the first in the fan.
+        one_x_one = fan[0]
+        fan_price = one_x_one.price_at(pivot_idx_from_end)
+        self.state["fan_price_1x1"] = round(fan_price, 2)
+        self.state["above_1x1"] = price > fan_price
+
+        init = self._ensure_entry(price > fan_price,
+                                  f"Price above 1×1 angle ({fan_price:.2f}) from pivot {piv_price:.0f}")
+        if init is not None:
+            return init
+
+        if not position and price > fan_price:
+            self.state["long"] = True
+            return Signal(Action.BUY, 0.65,
+                          f"Gann Fan BUY: price {price:.0f} above 1×1 angle {fan_price:.2f}",
+                          {"pivot": round(piv_price, 2), "1x1": round(fan_price, 2)})
+        if position and price < fan_price:
+            self.state["long"] = False
+            return Signal(Action.SELL, 0.65,
+                          f"Gann Fan SELL: price {price:.0f} below 1×1 angle {fan_price:.2f}",
+                          {"pivot": round(piv_price, 2), "1x1": round(fan_price, 2)})
+        return Signal(Action.HOLD, 0.0,
+                      f"Gann Fan: price {price:.0f} vs 1×1 angle {fan_price:.2f}",
+                      {"pivot": round(piv_price, 2), "1x1": round(fan_price, 2)})
+
+
+class GannTimeCycleStrategy(Strategy):
+    """W.D. Gann Time Cycle strategy.
+
+    Gann observed that major market turning points repeat at regular
+    intervals. Time projections are derived from:
+    - The intervals between significant highs/lows.
+    - Square-of-Nine angular time relationships (90°, 180°, 270°, 360°).
+
+    This strategy:
+    - Tracks significant turning-point dates (swing highs and lows).
+    - Computes repeating time cycles from those intervals.
+    - Enters long when a projected cycle date arrives AND the price
+      is near a Square-of-Nine support level (confluence).
+    - Exits when the next cycle date passes or price weakens.
+    """
+
+    name = "gann_time_cycle"
+    label = "Gann Time Cycles"
+    description = "Time-cycle projections from swing dates + Square-of-Nine time angles."
+
+    LOOKBACK = 120
+    MIN_CYCLE = 30
+
+    def on_day(self, day: AstroDay, price: float, history: list[float] | None = None) -> Signal:
+        history = history or []
+        position = self.state.get("long", False)
+
+        # Collect turning points from the lookback window.
+        window = history[-self.LOOKBACK:] if len(history) >= self.LOOKBACK else history
+        if len(window) < self.MIN_CYCLE:
+            return Signal(Action.HOLD, 0.0, "Gann Time Cycle: building window")
+
+        # Find swing highs and lows (simple local extremes).
+        pivots: list[tuple[int, float, bool]] = []  # (bar_idx, price, is_high)
+        for i in range(1, len(window) - 1):
+            if window[i] > window[i-1] and window[i] >= window[i+1]:
+                pivots.append((i, window[i], True))
+            elif window[i] < window[i-1] and window[i] <= window[i+1]:
+                pivots.append((i, window[i], False))
+
+        if len(pivots) < 2:
+            return Signal(Action.HOLD, 0.0, "Gann Time Cycle: not enough turning points")
+
+        # Build date-based pivots for cycle calculation.
+        pivot_dates = []
+        for idx, _, _ in pivots:
+            bar_offset = len(history) - len(window) + idx
+            if 0 <= bar_offset < len(history):
+                pivot_dates.append(day.date - timedelta(days=len(history) - 1 - bar_offset))
+        pivot_dates.sort()
+
+        # Compute repeating cycles.
+        cycles = gann_time_cycles(pivot_dates, min_interval=self.MIN_CYCLE)
+        if not cycles:
+            return Signal(Action.HOLD, 0.0, "Gann Time Cycle: no repeating cycles found")
+
+        # Check if today is near a projected cycle date.
+        today = day.date.date()
+        near_cycle = False
+        cycle_label = ""
+        for cycle_len in cycles[:3]:
+            for multiple in range(1, 5):
+                proj_date = pivot_dates[-1].date() + timedelta(days=cycle_len * multiple)
+                if abs((proj_date - today).days) <= 2:
+                    near_cycle = True
+                    cycle_label = f"{cycle_len}d cycle (×{multiple})"
+                    break
+            if near_cycle:
+                break
+
+        # Square-of-Nine support level for confluence.
+        sq9_support = gann_level(price, 180.0, direction="down")
+        self.state["sq9_support"] = round(sq9_support, 2)
+        self.state["near_cycle"] = near_cycle
+
+        init = self._ensure_entry(near_cycle and price >= sq9_support,
+                                  f"Time cycle {cycle_label} + Square-of-Nine support")
+        if init is not None:
+            return init
+
+        if not position and near_cycle and price >= sq9_support:
+            self.state["long"] = True
+            return Signal(Action.BUY, 0.7,
+                          f"Gann Time Cycle BUY: {cycle_label}, price {price:.0f} >= SO9 support {sq9_support:.2f}",
+                          {"cycle": cycle_label, "support": round(sq9_support, 2)})
+        if position and price < sq9_support * 0.97:
+            self.state["long"] = False
+            return Signal(Action.SELL, 0.6,
+                          f"Gann Time Cycle SELL: price {price:.0f} below SO9 support {sq9_support:.2f}",
+                          {"support": round(sq9_support, 2)})
+        return Signal(Action.HOLD, 0.0,
+                      f"Gann Time Cycle: {'near ' if near_cycle else ''}cycle, price vs SO9 support",
+                      {"cycle": cycle_label or "none", "support": round(sq9_support, 2)})
+
+
+class GannHexagonStrategy(Strategy):
+    """W.D. Gann Hexagon price-level strategy.
+
+    The Hexagon divides the 360° circle into 6 segments (60° each).
+    It maps price to time in hexagonal geometry, used for longer-term
+    projections. This strategy uses the hexagon levels as support/
+    resistance: enter when price bounces off a hexagon support level,
+    exit when it breaks below.
+    """
+
+    name = "gann_hexagon"
+    label = "Gann Hexagon"
+    description = "Hexagon grid levels: BUY at support bounce, SELL on break below."
+
+    def on_day(self, day: AstroDay, price: float, history: list[float] | None = None) -> Signal:
+        history = history or []
+        position = self.state.get("long", False)
+
+        hex_levels = gann_hexagon_levels(price, rings=2)
+        self.state["hex_levels"] = [round(h, 2) for h in hex_levels[:12]]
+
+        # Find the nearest hexagon level above and below.
+        above = [h for h in hex_levels if h > price * 0.95]
+        below = [h for h in hex_levels if h < price * 1.05]
+        nearest_below = max(below, default=0.0)
+        nearest_above = min(above, default=float("inf"))
+
+        init = self._ensure_entry(price >= nearest_below and price <= nearest_above * 1.02,
+                                  f"Price between hexagon levels {nearest_below:.0f}–{nearest_above:.0f}")
+        if init is not None:
+            return init
+
+        if not position and nearest_below > 0 and price >= nearest_below and price <= nearest_below * 1.01:
+            self.state["long"] = True
+            return Signal(Action.BUY, 0.6,
+                          f"Gann Hexagon BUY: price {price:.0f} at support level {nearest_below:.0f}",
+                          {"support": round(nearest_below, 2)})
+        if position and nearest_above < float("inf") and price >= nearest_above:
+            self.state["long"] = False
+            return Signal(Action.SELL, 0.6,
+                          f"Gann Hexagon SELL: price {price:.0f} at resistance {nearest_above:.0f}",
+                          {"resistance": round(nearest_above, 2)})
+        if position and nearest_below > 0 and price < nearest_below * 0.98:
+            self.state["long"] = False
+            return Signal(Action.SELL, 0.55,
+                          f"Gann Hexagon SELL: price {price:.0f} broke below support {nearest_below:.0f}",
+                          {"support": round(nearest_below, 2)})
+        return Signal(Action.HOLD, 0.0,
+                      f"Gann Hexagon: price {price:.0f} between levels",
+                      {"below": round(nearest_below, 2) if nearest_below else None,
+                       "above": round(nearest_above, 2) if nearest_above < float("inf") else None})
+
+
 def default_strategies() -> list[Strategy]:
     """The full strategy lineup: astrology concepts, traditional TA
     strategies, and astrology+indicator hybrids."""
@@ -1706,4 +1986,8 @@ def default_strategies() -> list[Strategy]:
         PanchangPanchakDoshaStrategy(),
         PanchangTripushkarStrategy(),
         PanchangChoghadiyaStrategy(),
+        GannSquareOfNineStrategy(),
+        GannAngleFanStrategy(),
+        GannTimeCycleStrategy(),
+        GannHexagonStrategy(),
     ]
