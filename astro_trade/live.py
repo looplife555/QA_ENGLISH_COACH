@@ -25,6 +25,9 @@ Multiple free, public, no-key sources for real market data:
 - **Coinpaprika** (`api.coinpaprika.com/v1`) - OHLCV historical data
   for 25,000+ coins. Free, no key for basic endpoints.
 
+- **Bybit V5** (`api.bybit.com/v5/market/kline`) - real OHLCV klines
+  for spot pairs. No key required for public market data.
+
 - **Nitya Panchangam** (`nityapanchangam.com`) for the daily Hindu
   Panchang - tithi, nakshatra, yoga, karana, sunrise/sunset, muhurta
   (rahu kalam, yamagandam, etc.) and the Sun/Moon longitudes for any
@@ -32,7 +35,7 @@ Multiple free, public, no-key sources for real market data:
 
 All price fetchers try the sources in order
 (Binance → CoinGecko → OKX → Kraken → Coinbase → CoinLore →
-Coinpaprika → synthetic) and degrade gracefully: if every network source is
+Coinpaprika → Bybit → synthetic) and degrade gracefully: if every network source is
 unavailable, the seeded synthetic series is returned so the app never
 hard-fails.
 
@@ -85,6 +88,12 @@ KRAKEN_INTERVALS = {"1d": 1440, "4h": 240, "1h": 60}
 # Maps AstroTrade timeframe keys to Coinbase candle granularity (seconds).
 COINBASE_GRANULARITY = {"1d": 86400, "4h": 14400, "1h": 3600}
 
+# Bybit public market data.
+BYBIT_BASE = "https://api.bybit.com/v5/market/kline"
+
+# Maps AstroTrade timeframe keys to Bybit kline intervals.
+BYBIT_INTERVALS = {"1d": "D", "4h": "240", "1h": "60"}
+
 # ---------------------------------------------------------------------------
 # Live coin registry
 # ---------------------------------------------------------------------------
@@ -95,62 +104,62 @@ LIVE_COINS: dict[str, dict] = {
     "btc_live": {
         "symbol": "BTCUSDT", "okx_symbol": "BTC-USDT", "name": "BTC/USDT",
         "coingecko_id": "bitcoin", "kraken": "XBTUSD", "coinbase": "BTC-USD",
-        "coinlore": "1", "coinpaprika": "btc-bitcoin", "default_price": 90_000.0,
+        "coinlore": "1", "coinpaprika": "btc-bitcoin", "bybit": "BTCUSDT", "default_price": 90_000.0,
     },
     "eth_live": {
         "symbol": "ETHUSDT", "okx_symbol": "ETH-USDT", "name": "ETH/USDT",
         "coingecko_id": "ethereum", "kraken": "ETHUSD", "coinbase": "ETH-USD",
-        "coinlore": "2", "coinpaprika": "eth-ethereum", "default_price": 3_000.0,
+        "coinlore": "2", "coinpaprika": "eth-ethereum", "bybit": "ETHUSDT", "default_price": 3_000.0,
     },
     "sol_live": {
         "symbol": "SOLUSDT", "okx_symbol": "SOL-USDT", "name": "SOL/USDT",
         "coingecko_id": "solana", "kraken": "SOLUSD", "coinbase": "SOL-USD",
-        "coinlore": "332", "coinpaprika": "sol-solana", "default_price": 180.0,
+        "coinlore": "332", "coinpaprika": "sol-solana", "bybit": "SOLUSDT", "default_price": 180.0,
     },
     "bnb_live": {
         "symbol": "BNBUSDT", "okx_symbol": "BNB-USDT", "name": "BNB/USDT",
         "coingecko_id": "binancecoin", "kraken": "BNBUSD", "coinbase": "BNB-USD",
-        "coinlore": "900", "coinpaprika": "bnb-binance-coin", "default_price": 600.0,
+        "coinlore": "900", "coinpaprika": "bnb-binance-coin", "bybit": "BNBUSDT", "default_price": 600.0,
     },
     "xrp_live": {
         "symbol": "XRPUSDT", "okx_symbol": "XRP-USDT", "name": "XRP/USDT",
         "coingecko_id": "ripple", "kraken": "XRPUSD", "coinbase": "XRP-USD",
-        "coinlore": "4", "coinpaprika": "xrp-xrp", "default_price": 0.60,
+        "coinlore": "4", "coinpaprika": "xrp-xrp", "bybit": "XRPUSDT", "default_price": 0.60,
     },
     "ada_live": {
         "symbol": "ADAUSDT", "okx_symbol": "ADA-USDT", "name": "ADA/USDT",
         "coingecko_id": "cardano", "kraken": "ADAUSD", "coinbase": "ADA-USD",
-        "coinlore": "80", "coinpaprika": "ada-cardano", "default_price": 0.50,
+        "coinlore": "80", "coinpaprika": "ada-cardano", "bybit": "ADAUSDT", "default_price": 0.50,
     },
     "doge_live": {
         "symbol": "DOGEUSDT", "okx_symbol": "DOGE-USDT", "name": "DOGE/USDT",
         "coingecko_id": "dogecoin", "kraken": "DOGEUSD", "coinbase": "DOGE-USD",
-        "coinlore": "6", "coinpaprika": "doge-dogecoin", "default_price": 0.15,
+        "coinlore": "6", "coinpaprika": "doge-dogecoin", "bybit": "DOGEUSDT", "default_price": 0.15,
     },
     "avax_live": {
         "symbol": "AVAXUSDT", "okx_symbol": "AVAX-USDT", "name": "AVAX/USDT",
         "coingecko_id": "avalanche-2", "kraken": "AVAXUSD", "coinbase": "AVAX-USD",
-        "coinlore": "3306", "coinpaprika": "avax-avalanche-2", "default_price": 35.0,
+        "coinlore": "3306", "coinpaprika": "avax-avalanche-2", "bybit": "AVAXUSDT", "default_price": 35.0,
     },
     "dot_live": {
         "symbol": "DOTUSDT", "okx_symbol": "DOT-USDT", "name": "DOT/USDT",
         "coingecko_id": "polkadot", "kraken": "DOTUSD", "coinbase": "DOT-USD",
-        "coinlore": "243", "coinpaprika": "dot-polkadot", "default_price": 7.0,
+        "coinlore": "243", "coinpaprika": "dot-polkadot", "bybit": "DOTUSDT", "default_price": 7.0,
     },
     "link_live": {
         "symbol": "LINKUSDT", "okx_symbol": "LINK-USDT", "name": "LINK/USDT",
         "coingecko_id": "chainlink", "kraken": "LINKUSD", "coinbase": "LINK-USD",
-        "coinlore": "770", "coinpaprika": "link-chainlink", "default_price": 14.0,
+        "coinlore": "770", "coinpaprika": "link-chainlink", "bybit": "LINKUSDT", "default_price": 14.0,
     },
     "matic_live": {
         "symbol": "MATICUSDT", "okx_symbol": "MATIC-USDT", "name": "MATIC/USDT",
         "coingecko_id": "matic-network", "kraken": "MATICUSD", "coinbase": "MATIC-USD",
-        "coinlore": "3313", "coinpaprika": "matic-polygon", "default_price": 0.70,
+        "coinlore": "3313", "coinpaprika": "matic-polygon", "bybit": "MATICUSDT", "default_price": 0.70,
     },
     "ltc_live": {
         "symbol": "LTCUSDT", "okx_symbol": "LTC-USDT", "name": "LTC/USDT",
         "coingecko_id": "litecoin", "kraken": "LTCUSD", "coinbase": "LTC-USD",
-        "coinlore": "5", "coinpaprika": "ltc-litecoin", "default_price": 80.0,
+        "coinlore": "5", "coinpaprika": "ltc-litecoin", "bybit": "LTCUSDT", "default_price": 80.0,
     },
 }
 
@@ -475,6 +484,51 @@ def fetch_coinpaprika_klines(coin_id: str = "btc-bitcoin", tf: str = "1d",
 
 
 # ---------------------------------------------------------------------------
+# Source 8: Bybit
+# ---------------------------------------------------------------------------
+def fetch_bybit_klines(symbol: str = "BTCUSDT", tf: str = "1d",
+                       days: int = 365) -> list[dict] | None:
+    """Fetch real OHLCV klines from Bybit V5 public market data.
+
+    Bybit returns {"retCode":0,"result":{"list":[[start,open,high,low,close,volume,turnover],...]}}
+    where start is in milliseconds and the list is newest-first.
+    Returns sorted ascending points or None on failure.
+    """
+    if tf not in BYBIT_INTERVALS:
+        return None
+    interval = BYBIT_INTERVALS[tf]
+    limit = min(days * len(TIMEFRAMES[tf]["hours"]), 1000)  # Bybit caps at 1000
+    if limit < 2:
+        limit = 2
+    url = (f"{BYBIT_BASE}?category=spot&symbol={symbol}"
+           f"&interval={interval}&limit={limit}")
+    raw = _get_json(url)
+    if not raw or not isinstance(raw, dict):
+        return None
+    if raw.get("retCode") != 0:
+        return None
+    result = raw.get("result")
+    if not result or not isinstance(result, dict):
+        return None
+    data = result.get("list")
+    if not data or not isinstance(data, list):
+        return None
+
+    points: list[dict] = []
+    for k in data:
+        start_ms, close = k[0], k[4]
+        try:
+            date = datetime.fromtimestamp(int(start_ms) / 1000, tz=timezone.utc)
+            price = float(close)
+        except (ValueError, IndexError, TypeError):
+            continue
+        if price > 0:
+            points.append({"date": date, "close": price})
+    points.sort(key=lambda p: p["date"])
+    return points or None
+
+
+# ---------------------------------------------------------------------------
 # Combined fetcher with fallback chain
 # ---------------------------------------------------------------------------
 def fetch_live_series(dataset_id: str, tf: str = "1d",
@@ -524,7 +578,12 @@ def fetch_live_series(dataset_id: str, tf: str = "1d",
     if live:
         return live
 
-    # 8. Synthetic fallback
+    # 8. Bybit
+    live = fetch_bybit_klines(symbol=coin["bybit"], tf=tf, days=days)
+    if live:
+        return live
+
+    # 9. Synthetic fallback
     return synthetic_series_tf(
         tf, days=days, start_price=coin["default_price"],
         vol_annual=0.70, seed=seed)
@@ -595,7 +654,7 @@ def live_dataset_choices() -> list[dict]:
     source.
     """
     return [
-        {"id": key, "name": f"{coin['name']} live (7 sources, no key)"}
+        {"id": key, "name": f"{coin['name']} live (8 sources, no key)"}
         for key, coin in LIVE_COINS.items()
     ]
 
