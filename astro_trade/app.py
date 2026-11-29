@@ -172,14 +172,19 @@ def api_backtest(dataset: str = "btc", fee: float = 10.0,
     }
 
 
-def _live_prices(dataset: str, tf: str, days: int) -> list[dict]:
+def _tf_bar_minutes(tf: str) -> int:
+    """Return the bar width in minutes for a timeframe key."""
+    return {"5m": 5, "15m": 15, "30m": 30, "1h": 60, "4h": 240, "1d": 1440}.get(tf, 60)
+
+
+def _live_prices(dataset: str, tf: str, days: int) -> tuple[list[dict], str, bool]:
     """Resolve a dataset into price points at a given timeframe, with
     the series ending on *today*.
 
-    Live Binance datasets (btc_live/eth_live) fetch real klines at the
-    requested timeframe; if the network is unreachable they fall back
-    to a seeded synthetic series that still ends today, so the live
-    direction always reflects the current date.
+    For live datasets, after fetching the kline series (which contains
+    only *closed* candles), the real-time ticker price is fetched and
+    appended as a new bar so strategies evaluate on the current price.
+    Returns (prices, source_name, is_live).
     """
     # Start date so the generated series ends on today.
     today = datetime.now(timezone.utc).date()
@@ -188,23 +193,36 @@ def _live_prices(dataset: str, tf: str, days: int) -> list[dict]:
     if dataset in LIVE_COINS:
         coin = LIVE_COINS[dataset]
         live = fetch_live_series(dataset, tf=tf, days=days)
-        if live:
-            return live
-        # Offline fallback: synthetic series ending today.
-        return synthetic_series_tf(tf, start=start, days=days,
-                                   start_price=coin["default_price"],
-                                   vol_annual=0.70, seed=11)
+        source = "network"
+        if not live:
+            source = "synthetic"
+            live = synthetic_series_tf(tf, start=start, days=days,
+                                       start_price=coin["default_price"],
+                                       vol_annual=0.70, seed=11)
+        # Append the real-time ticker price as the latest bar.
+        lp = fetch_live_price(dataset)
+        if lp:
+            price, src_name = lp
+            last_dt = live[-1]["date"]
+            # Place the live price at a time after the last closed bar.
+            bar_min = _tf_bar_minutes(tf)
+            live_dt = last_dt + timedelta(minutes=bar_min)
+            live.append({"date": live_dt, "close": price})
+            source = src_name
+            is_live = True
+            return live, source, is_live
+        return live, source, False
     if dataset in DATASETS:
         cfg = DATASETS[dataset]
         return synthetic_series_tf(tf, start=start, days=days,
                                    start_price=cfg["start_price"],
-                                   vol_annual=cfg["vol"], seed=cfg["seed"])
+                                   vol_annual=cfg["vol"], seed=cfg["seed"]), "synthetic", False
     # Uploaded dataset at daily granularity - reuse as-is.
     if dataset in _uploads:
-        return _uploads[dataset]
+        return _uploads[dataset], "upload", False
     # Unknown -> default to synthetic BTC so the panel still works.
     return synthetic_series_tf(tf, start=start, days=days, start_price=90_000.0,
-                               vol_annual=0.55, seed=11)
+                               vol_annual=0.55, seed=11), "synthetic", False
 
 
 @app.get("/api/direction")
@@ -227,7 +245,7 @@ def api_direction(dataset: str = "btc_live", tf: str = "1d",
     # for the indicator strategies (MAs use ~60 bars).
     cap = {"1d": 365, "4h": 180, "1h": 42, "30m": 30, "15m": 20, "5m": 10}
     eff_days = min(days, cap.get(tf, 120))
-    prices = _live_prices(dataset, tf, eff_days)
+    prices, source, is_live = _live_prices(dataset, tf, eff_days)
     if not prices:
         return JSONResponse({"error": "no price data available"}, status_code=503)
 
@@ -238,6 +256,9 @@ def api_direction(dataset: str = "btc_live", tf: str = "1d",
     result["range"] = {"start": prices[0]["date"].date().isoformat(),
                        "end": prices[-1]["date"].date().isoformat()}
     result["bars"] = len(prices)
+    result["source"] = source
+    result["is_live"] = is_live
+    result["last_price"] = prices[-1]["close"]
     # Muhurta timing windows for the latest date (Mumbai).
     try:
         mt = muhurta_timings(prices[-1]["date"])
@@ -339,6 +360,9 @@ HTML_PAGE = """<!doctype html>
          color:var(--mut); border-bottom:2px solid transparent; transition:color .15s; }
   .tab:hover { color:var(--fg); }
   .tab.active { color:var(--blue); border-bottom-color:var(--blue); }
+  .src-badge { display:inline-block; padding:1px 8px; border-radius:10px; font-size:11px; font-weight:600; margin-top:2px; }
+  .src-badge.live { background:#0a3d2e; color:#00e676; }
+  .src-badge.synthetic { background:#4a3a1a; color:#ffb74d; }
 </style>
 </head>
 <body>
@@ -810,6 +834,9 @@ function renderDirection(d) {
       <div class="dir-meta">
         <div class="big">${dir} · confidence ${(d.confidence*100).toFixed(0)}%</div>
         <div class="muted">${d.dataset} · ${d.timeframe} · ${d.date} · price ${Number(d.price).toLocaleString(undefined,{maximumFractionDigits:2})}</div>
+        <div class="muted" style="margin-top:2px">
+          <span class="src-badge ${d.is_live?'live':'synthetic'}">${d.is_live?'● LIVE · '+esc(d.source):'○ SYNTHETIC · offline'}</span>
+        </div>
         <div class="muted">vote score ${d.score>0?"+":""}${d.score} (buy ${d.buy_score} / sell ${d.sell_score})</div>
       </div>
       <div class="dir-stats">
