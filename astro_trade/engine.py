@@ -182,6 +182,7 @@ def _run_one(name: str, label: str, description: str, strategy: Strategy,
     signals_out: list[dict] = []
     open_trade: Trade | None = None
     entry_bar_idx = -1
+    entry_cash = initial
     moon_cache = moon_cache if moon_cache is not None else {}
 
     fee = 1.0 + fee_bps / 10000.0
@@ -193,6 +194,7 @@ def _run_one(name: str, label: str, description: str, strategy: Strategy,
         sig = strategy.on_day(a, price, history)
 
         if sig.action == Action.BUY and not position:
+            entry_cash = cash
             shares = cash / (price * fee)
             cash = 0.0
             position = True
@@ -210,7 +212,7 @@ def _run_one(name: str, label: str, description: str, strategy: Strategy,
             open_trade.return_pct = ((price / open_trade.entry_price) / (fee * fee) - 1.0) * 100.0
             open_trade.exit_confidence = sig.confidence
             open_trade.bars_held = len(equity) - entry_bar_idx
-            open_trade.pnl = cash - initial
+            open_trade.pnl = cash - entry_cash
             trades.append(open_trade)
             open_trade = None
             signals_out.append({"date": a.date.date().isoformat(), "action": "SELL",
@@ -231,7 +233,7 @@ def _run_one(name: str, label: str, description: str, strategy: Strategy,
         open_trade.exit_price = last_price
         open_trade.return_pct = ((last_price / open_trade.entry_price) / (fee * fee) - 1.0) * 100.0
         open_trade.bars_held = len(equity) - entry_bar_idx
-        open_trade.pnl = cash + shares * last_price - initial
+        open_trade.pnl = (cash + shares * last_price) - entry_cash
         trades.append(open_trade)
 
     return StrategyResult(
@@ -269,6 +271,7 @@ def _combined_result(strategies: list[Strategy], results: list[StrategyResult],
     fee = 1.0 + fee_bps / 10000.0
     open_trade: Trade | None = None
     entry_bar_idx = -1
+    entry_cash = initial
     history: list[float] = []
     moon_cache = moon_cache if moon_cache is not None else {}
     clones = [_clone(s) for s in strategies]
@@ -297,6 +300,7 @@ def _combined_result(strategies: list[Strategy], results: list[StrategyResult],
         # Require ~2 strategies' worth of agreement (score threshold 1.5) to
         # avoid churn from low-confidence single-strategy signals.
         if score >= 1.5 and not position:
+            entry_cash = cash
             shares = cash / (first_price * fee)
             cash = 0.0
             position = True
@@ -315,7 +319,7 @@ def _combined_result(strategies: list[Strategy], results: list[StrategyResult],
             open_trade.return_pct = ((first_price / open_trade.entry_price) / (fee * fee) - 1.0) * 100.0
             open_trade.exit_confidence = round(abs(score), 2)
             open_trade.bars_held = len(equity) - entry_bar_idx
-            open_trade.pnl = cash - initial
+            open_trade.pnl = cash - entry_cash
             trades.append(open_trade)
             open_trade = None
             signals_out.append({"date": day_date.isoformat(), "action": "SELL",
@@ -335,7 +339,7 @@ def _combined_result(strategies: list[Strategy], results: list[StrategyResult],
         open_trade.exit_price = last_price
         open_trade.return_pct = ((last_price / open_trade.entry_price) / (fee * fee) - 1.0) * 100.0
         open_trade.bars_held = len(equity) - entry_bar_idx
-        open_trade.pnl = cash + shares * last_price - initial
+        open_trade.pnl = (cash + shares * last_price) - entry_cash
         trades.append(open_trade)
 
     return StrategyResult(
