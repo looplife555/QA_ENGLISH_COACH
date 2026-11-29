@@ -424,6 +424,10 @@ HTML_PAGE = """<!doctype html>
 
   /* Trades expansion */
   tr.trades-row td { padding: 0; border-bottom: 1px solid var(--line); }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 10px; font-size: 11px; font-weight: 600; white-space: nowrap; }
+  .badge-strategy { background: #1f6feb22; color: #58a6ff; border: 1px solid #1f6feb55; }
+  .badge-sl { background: #f8514922; color: #ff7b72; border: 1px solid #f8514955; }
+  .badge-eod { background: #d2992222; color: #e3b341; border: 1px solid #d2992255; }
   .trades-wrap { padding: 12px 16px 16px 16px; background: var(--panel2); }
   .trades-wrap .trades-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
   .trades-wrap .trades-head h3 { margin: 0; font-size: 13px; font-weight: 600; color: var(--fg); }
@@ -887,6 +891,13 @@ function renderSigs() {
 }
 
 
+function exitTypeBadge(type) {
+  if (!type || type === 'strategy') return '<span class="badge badge-strategy">Strategy</span>';
+  if (type === 'stop_loss') return '<span class="badge badge-sl">Stop-Loss</span>';
+  if (type === 'end_of_data') return '<span class="badge badge-eod">End</span>';
+  return '<span class="badge">' + esc(type) + '</span>';
+}
+
 function renderTrades() {
   const rep = DATA.report;
   const s = (rep.combined && rep.combined.name === selected) ? rep.combined
@@ -937,11 +948,13 @@ function renderTrades() {
       + '<td>' + esc(t.timeframe || tf) + '</td>'
       + '<td>' + fmtPrice(t.entry_price) + '</td>'
       + '<td>' + fmtPrice(t.exit_price) + '</td>'
+      + '<td>' + (t.stop_loss_price != null ? t.stop_loss_price.toFixed(2) : emdash) + '</td>'
       + '<td class="' + retClass + '">' + fmtPct(t.return_pct) + '</td>'
       + '<td class="' + pnlClass + '">' + pnlStr + '</td>'
       + '<td>' + (t.bars_held || 0) + '</td>'
       + '<td>' + (t.entry_confidence ? t.entry_confidence.toFixed(2) : emdash) + '</td>'
       + '<td>' + (t.exit_confidence ? t.exit_confidence.toFixed(2) : emdash) + '</td>'
+      + '<td>' + exitTypeBadge(t.exit_type) + '</td>'
       + '<td style="white-space:normal;max-width:240px" class="muted">' + esc(t.reason || emdash) + '</td>'
       + '</tr>';
   }
@@ -960,9 +973,9 @@ function renderTrades() {
     + '    <thead><tr>'
     + '      <th>#</th><th>Entry Date</th><th>Entry Time (IST)</th>'
     + '      <th>Exit Date</th><th>Exit Time (IST)</th><th>TF</th>'
-    + '      <th>Buy Price</th><th>Sell Price</th><th>Return %</th>'
+    + '      <th>Buy Price</th><th>Sell Price</th><th>SL Price</th><th>Return %</th>'
     + '      <th>P&amp;L</th><th>Bars</th><th>Entry Conf</th>'
-    + '      <th>Exit Conf</th><th>Reason</th>'
+    + '      <th>Exit Conf</th><th>Exit</th><th>Reason</th>'
     + '    </tr></thead>'
     + '    <tbody>' + rowsHtml + '</tbody>'
     + '  </table>'
