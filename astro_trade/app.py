@@ -494,8 +494,8 @@ async function init() {
     `<div class="ev"><span class="d">${esc(e.date)}</span> ${esc(e.detail)}</div>`).join("") ||
     `<div class="muted">No events in the next 60 days.</div>`;
   loadPanchang();
-  $("#dirTf").addEventListener("change", loadDirection);
-  $("#dirRefresh").addEventListener("click", loadDirection);
+  $(\"dirTf\").addEventListener("change", loadDirection);
+  $(\"dirRefresh\").addEventListener("click", loadDirection);
   await loadDirection();
 }
 
@@ -724,12 +724,12 @@ function groupRetro(list) {
 }
 
 async function loadDirection() {
-  const body = $("#dirBody");
+  const body = $(\"dirBody\");
   body.className = "muted";
   body.textContent = "loading live direction…";
   try {
-    const tf = $("#dirTf").value;
-    const ds = $("#dataset").value;
+    const tf = $(\"dirTf\").value;
+    const ds = $(\"dataset\").value;
     const r = await fetch(`/api/direction?dataset=${encodeURIComponent(ds)}&tf=${tf}&fee=${$("fee").value}`);
     const d = await r.json();
     if (d.error) throw new Error(d.error);
@@ -748,7 +748,7 @@ function esc(v) {
 }
 
 function renderDirection(d) {
-  const body = $("#dirBody");
+  const body = $(\"dirBody\");
   body.className = "";
   const dir = d.direction;
   const cls = dir === "BUY" ? "dir-buy" : dir === "SELL" ? "dir-sell" : "dir-hold";
@@ -768,9 +768,9 @@ function renderDirection(d) {
     <div class="pc-grid" style="margin-top:10px">
       <div><div class="k">Sunrise</div><div class="v">${esc(mh.sunrise)||"—"}</div></div>
       <div><div class="k">Sunset</div><div class="v">${esc(mh.sunset)||"—"}</div></div>
-      <div><div class="k">Abhijit ✓</div><div class="v pos">${esc(mh.abhijit?mh.abhijit.start+"–"+mh.abhijit.end:"—"}</div></div>
-      <div><div class="k">Rahu Kalam ✗</div><div class="v neg">${esc(mh.rahu_kalam?mh.rahu_kalam.start+"–"+mh.rahu_kalam.end:"—"}</div></div>
-      <div><div class="k">Yamaganda ✗</div><div class="v neg">${esc(mh.yamagandam?mh.yamagandam.start+"–"+mh.yamagandam.end:"—"}</div></div>
+      <div><div class="k">Abhijit ✓</div><div class="v pos">${esc(mh.abhijit?mh.abhijit.start+"–"+mh.abhijit.end:"—")}</div></div>
+      <div><div class="k">Rahu Kalam ✗</div><div class="v neg">${esc(mh.rahu_kalam?mh.rahu_kalam.start+"–"+mh.rahu_kalam.end:"—")}</div></div>
+      <div><div class="k">Yamaganda ✗</div><div class="v neg">${esc(mh.yamagandam?mh.yamagandam.start+"–"+mh.yamagandam.end:"—")}</div></div>
     </div>` : "";
   const liveNote = lp && lp.yoga ? `<div class="muted" style="margin-top:8px;font-size:12px">Live API cross-check: ${esc(lp.tithi)||"—"} · ${esc(lp.yoga)||"—"} · ${esc(lp.karana)||"—"}</div>` : "";
   body.innerHTML = `
@@ -788,7 +788,7 @@ function renderDirection(d) {
       </div>
     </div>
     ${pcRows}${mhRows}${liveNote}`;
-  $("#liveSignals").innerHTML = d.signals.map(s => {
+  $(\"liveSignals\").innerHTML = d.signals.map(s => {
     const pc = s.action === "BUY" ? "buy" : s.action === "SELL" ? "sell" : "hold";
     return `<tr>
       <td>${esc(s.label)}${s.intraday?' <span class="muted" style="font-size:11px">⚡</span>':''}</td>
@@ -797,11 +797,11 @@ function renderDirection(d) {
       <td class="reason">${esc(s.reason)||"—"}</td>
     </tr>`;
   }).join("");
-  $("#liveCounts").textContent = `${d.counts.buy} buy · ${d.counts.sell} sell · ${d.counts.hold} hold of ${d.strategies_total} strategies`;
+  $(\"liveCounts\").textContent = `${d.counts.buy} buy · ${d.counts.sell} sell · ${d.counts.hold} hold of ${d.strategies_total} strategies`;
 }
 
 function drawLiveChart(d) {
-  const cv = $("#liveChart"), ctx = cv.getContext("2d");
+  const cv = $(\"liveChart\"), ctx = cv.getContext("2d");
   const W = cv.width, H = cv.height, PAD = {l:54, r:16, t:12, b:22};
   ctx.clearRect(0, 0, W, H);
   const sigs = (d.signals || []).filter(s => s.action === "BUY" || s.action === "SELL");
