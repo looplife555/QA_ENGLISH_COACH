@@ -187,12 +187,12 @@ def _run_one(name: str, label: str, description: str, strategy: Strategy,
             signals_out.append({"date": a.date.date().isoformat(), "action": "BUY",
                                 "confidence": sig.confidence, "reason": sig.reason})
         elif sig.action == Action.SELL and position:
-            cash = shares * price * fee
+            cash = shares * price / fee
             shares = 0.0
             position = False
             open_trade.exit_date = a.date
             open_trade.exit_price = price
-            open_trade.return_pct = (price / open_trade.entry_price - 1.0) * 100.0
+            open_trade.return_pct = ((price / open_trade.entry_price) / (fee * fee) - 1.0) * 100.0
             trades.append(open_trade)
             open_trade = None
             signals_out.append({"date": a.date.date().isoformat(), "action": "SELL",
@@ -211,7 +211,7 @@ def _run_one(name: str, label: str, description: str, strategy: Strategy,
         last_price = equity[-1]["price"]
         open_trade.exit_date = last_snapshot.date
         open_trade.exit_price = last_price
-        open_trade.return_pct = (last_price / open_trade.entry_price - 1.0) * 100.0
+        open_trade.return_pct = ((last_price / open_trade.entry_price) / (fee * fee) - 1.0) * 100.0
         trades.append(open_trade)
 
     return StrategyResult(
@@ -282,12 +282,12 @@ def _combined_result(strategies: list[Strategy], results: list[StrategyResult],
             signals_out.append({"date": day_date.isoformat(), "action": "BUY",
                                 "confidence": round(score, 2), "reason": "Combined vote: " + "; ".join(notes)})
         elif score <= -1.5 and position:
-            cash = shares * first_price * fee
+            cash = shares * first_price / fee
             shares = 0.0
             position = False
             open_trade.exit_date = a.date
             open_trade.exit_price = first_price
-            open_trade.return_pct = (first_price / open_trade.entry_price - 1.0) * 100.0
+            open_trade.return_pct = ((first_price / open_trade.entry_price) / (fee * fee) - 1.0) * 100.0
             trades.append(open_trade)
             open_trade = None
             signals_out.append({"date": day_date.isoformat(), "action": "SELL",
@@ -305,7 +305,7 @@ def _combined_result(strategies: list[Strategy], results: list[StrategyResult],
         last_price = equity[-1]["price"]
         open_trade.exit_date = astro_by_day[groups[-1][0]].date
         open_trade.exit_price = last_price
-        open_trade.return_pct = (last_price / open_trade.entry_price - 1.0) * 100.0
+        open_trade.return_pct = ((last_price / open_trade.entry_price) / (fee * fee) - 1.0) * 100.0
         trades.append(open_trade)
 
     return StrategyResult(
@@ -414,11 +414,20 @@ def live_direction(
     for strat in strategies:
         history: list[float] = []
         last_sig: Signal | None = None
+        # Track the strategy's *position state* (long/flat) rather than its
+        # last edge signal. Strategies emit BUY/SELL only on transitions, so
+        # the last signal is often HOLD even while the strategy is long.
+        in_market = False
         for a, price, _bars in _executions(strat, prices, astro_by_day,
                                            groups, moon_cache):
             history.append(price)
             last_sig = strat.on_day(a, price, history)
-        action = last_sig.action.value if last_sig else "HOLD"
+            if last_sig.action == Action.BUY:
+                in_market = True
+            elif last_sig.action == Action.SELL:
+                in_market = False
+        # The position-state action: BUY if long, SELL if flat.
+        action = "BUY" if in_market else "SELL"
         per_strategy.append({
             "name": strat.name,
             "label": strat.label,

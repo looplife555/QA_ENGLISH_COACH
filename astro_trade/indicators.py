@@ -14,13 +14,18 @@ def sma(values: list[float], period: int) -> float | None:
 
 
 def ema(values: list[float], period: int) -> float | None:
-    """Exponential moving average over the last `period` values."""
+    """Exponential moving average over the last `period` values.
+
+    Seeds with the SMA of the first `period` values in the window, then
+    applies the smoothing forward (oldest to newest) so the latest value
+    carries the full smoothing weight k.
+    """
     if len(values) < period:
         return None
     k = 2.0 / (period + 1.0)
-    # Seed with the SMA of the first `period` values of the available window.
-    seed = sum(values[-period:]) / period
-    for v in reversed(values[-period:-1] or []):
+    window = values[-period:]
+    seed = sum(window) / period
+    for v in window[1:]:
         seed = v * k + seed * (1.0 - k)
     return seed
 

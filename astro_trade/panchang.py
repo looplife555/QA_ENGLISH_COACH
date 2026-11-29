@@ -12,12 +12,11 @@ a backtest gets a real panchang snapshot, computed locally. The live
 Nitya Panchangam API (see `live.py`) remains a reference layer for
 cross-checking today's panchang on the dashboard.
 
-Note on convention: the local elements are computed from the ephemeris
-longitudes (tropical, the same convention the existing Vedic
-strategies use). The live API uses the Lahiri ayanamsa (sidereal), so
-absolute values can differ by the ayanamsa offset (~24 deg) - the
-local computation is self-consistent for backtesting, the API is a
-live reference.
+Note on ayanamsa: nakshatra and yoga are Vedic sidereal elements, so
+the local computation subtracts the Lahiri ayanamsa (~24 deg) from the
+tropical ecliptic longitudes before indexing. Tithi and karana depend
+only on the Moon-Sun elongation, which is ayanamsa-invariant. The live
+API also uses the Lahiri ayanamsa, so local and API values now agree.
 """
 from __future__ import annotations
 
@@ -287,21 +286,33 @@ def panchang_from_longitudes(sun_lon: float, moon_lon: float,
     tithi_name = TITHIS[tithi_num]
 
     # --- Nakshatra: Moon's position, 27 mansions of 13.333 deg ---
+    # Vedic nakshatras are sidereal: subtract the Lahiri ayanamsa first.
+    from .ephemeris import lahiri_ayanamsa
+    ayanamsa = lahiri_ayanamsa(date)
     nakshatra_span = 360.0 / 27.0
-    nakshatra_idx = int(moon_lon // nakshatra_span) % 27
+    moon_sid = (moon_lon - ayanamsa) % 360.0
+    nakshatra_idx = int(moon_sid // nakshatra_span) % 27
     nakshatra_name = NAKSHATRAS[nakshatra_idx]
-    offset = moon_lon - nakshatra_idx * nakshatra_span
+    offset = moon_sid - nakshatra_idx * nakshatra_span
     nakshatra_pada = int(offset // (nakshatra_span / 4.0)) + 1
     nakshatra_pada = min(nakshatra_pada, 4)
 
     # --- Yoga: (Sun + Moon) / 13.333 deg, 27 yogas ---
-    yoga_sum = (sun_lon + moon_lon) % 360.0
+    # Also sidereal: both longitudes shifted by the ayanamsa.
+    yoga_sum = ((sun_lon - ayanamsa) + (moon_lon - ayanamsa)) % 360.0
     yoga_idx = int(yoga_sum // nakshatra_span) % 27
     yoga_name = YOGAS[yoga_idx]
 
-    # --- Karana: half-tithi, (Moon - Sun) / 6 deg, 11 karanas ---
-    karana_idx = int(elong // 6.0) % 11
-    karana_name = KARANAS[karana_idx]
+    # --- Karana: half-tithi, (Moon - Sun) / 6 deg ---
+    # 7 moveable karanas cycle; every 7th position (Vishti slot) is
+    # replaced by one of the 4 fixed karanas, cycling in order.
+    half_tithi = int(elong // 6.0) % 60
+    moveable_idx = half_tithi % 7
+    if moveable_idx == 6:
+        # Vishti slot -> fixed karana (Shakuni, Chatushpada, Naga, Kimstughna)
+        karana_name = KARANAS[7 + (half_tithi // 7) % 4]
+    else:
+        karana_name = KARANAS[moveable_idx]
 
     return PanchangDay(
         date=date,
