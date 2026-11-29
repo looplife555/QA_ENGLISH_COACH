@@ -9,21 +9,23 @@ Cache key:  {dataset}:{timeframe}:{start_date}:{end_date}
 
 Each cache entry stores:
 - meta: dataset, timeframe, source, start/end dates, bar count, fetched_at
-- bars: list of {"date": ISO string, "close": float}
+- bars: list of full OHLCV+VWAP bars:
+  {"date": ISO string, "open", "high", "low", "close", "volume", "vwap"}
 
 Cache files are stored in astro_trade/.cache/ (gitignored).
 """
 from __future__ import annotations
 
 import json
-import os
 from datetime import datetime, timezone
 from pathlib import Path
 
 CACHE_DIR = Path(__file__).parent / ".cache"
 
-# File extensions
 CACHE_SUFFIX = ".json"
+
+# Fields stored per bar (all values are JSON-serializable).
+_BAR_FIELDS = ("open", "high", "low", "close", "volume", "vwap")
 
 
 def _cache_key(dataset: str, tf: str, start: str | None,
@@ -36,17 +38,48 @@ def _cache_key(dataset: str, tf: str, start: str | None,
 
 def _cache_path(key: str) -> Path:
     """Return the file path for a cache key."""
-    # Sanitize the key for filename safety.
     safe = key.replace(":", "_").replace("/", "_").replace(" ", "_")
     return CACHE_DIR / f"{safe}{CACHE_SUFFIX}"
+
+
+def _serialize_bar(p: dict) -> dict:
+    """Serialize a price bar dict to JSON-compatible format."""
+    dt = p["date"]
+    if isinstance(dt, datetime):
+        iso = dt.isoformat()
+    else:
+        iso = str(dt)
+    bar = {"date": iso}
+    for field in _BAR_FIELDS:
+        if field in p:
+            bar[field] = round(float(p[field]), 8)
+        elif field == "close":
+            bar[field] = round(float(p.get("close", 0.0)), 8)
+    return bar
+
+
+def _deserialize_bar(b: dict) -> dict:
+    """Deserialize a cached bar dict back to a price-bar dict."""
+    d = datetime.fromisoformat(b["date"])
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=timezone.utc)
+    bar = {"date": d, "close": float(b["close"])}
+    for field in _BAR_FIELDS:
+        if field in b:
+            bar[field] = float(b[field])
+    # Ensure all expected fields exist (fall back to close).
+    for field in _BAR_FIELDS:
+        if field not in bar:
+            bar[field] = float(b.get("close", 0.0))
+    return bar
 
 
 def get_cached(dataset: str, tf: str, start: str | None,
                end: str | None) -> list[dict] | None:
     """Retrieve cached price data if it exists for the given key.
 
-    Returns the list of {"date": datetime, "close": float} bars, or
-    None if no cache exists.
+    Returns the list of full bar dicts (with OHLCV+VWAP), or None
+    if no cache exists.
     """
     path = _cache_path(_cache_key(dataset, tf, start, end))
     if not path.exists():
@@ -55,12 +88,7 @@ def get_cached(dataset: str, tf: str, start: str | None,
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
         bars = data.get("bars", [])
-        result = []
-        for b in bars:
-            d = datetime.fromisoformat(b["date"])
-            if d.tzinfo is None:
-                d = d.replace(tzinfo=timezone.utc)
-            result.append({"date": d, "close": float(b["close"])})
+        result = [_deserialize_bar(b) for b in bars]
         result.sort(key=lambda p: p["date"])
         return result
     except (json.JSONDecodeError, KeyError, ValueError, TypeError):
@@ -78,15 +106,7 @@ def store_cached(dataset: str, tf: str, start: str | None,
     key = _cache_key(dataset, tf, start, end)
     path = _cache_path(key)
 
-    # Serialize bars to JSON-compatible format.
-    bars = []
-    for p in prices:
-        dt = p["date"]
-        if isinstance(dt, datetime):
-            iso = dt.isoformat()
-        else:
-            iso = str(dt)
-        bars.append({"date": iso, "close": round(float(p["close"]), 8)})
+    bars = [_serialize_bar(p) for p in prices]
 
     payload = {
         "meta": {

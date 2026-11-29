@@ -42,9 +42,12 @@ def synthetic_series(
     seed: int = 7,
 ) -> list[dict]:
     """Geometric-Brownian-motion price path with slow regime cycles,
-    so it resembles a volatile crypto asset (deterministic via seed)."""
+    so it resembles a volatile crypto asset (deterministic via seed).
+
+    Each bar includes OHLCV fields plus a VWAP (volume-weighted average
+    price) computed from typical price = (H+L+C)/3 and synthetic volume.
+    """
     rng = random.Random(seed)
-    # Slow trend cycles (bull / bear / sideways regimes) + noise.
     cycle_freq = 0.0021
     points: list[dict] = []
     price = start_price
@@ -52,7 +55,26 @@ def synthetic_series(
         trend = 0.00035 * math.sin(i * 0.011) + 0.0002 * math.cos(i * cycle_freq * 20)
         shock = rng.gauss(0.0, vol / math.sqrt(365.0))
         price *= math.exp(trend + shock)
-        points.append({"date": start + timedelta(days=i), "close": round(price, 2)})
+        close = round(price, 2)
+        # Synthetic OHLC: intraday range proportional to volatility.
+        intraday_range = close * (vol / math.sqrt(365.0)) * rng.uniform(0.5, 1.5)
+        high = round(close + intraday_range * rng.uniform(0.3, 0.7), 2)
+        low = round(close - intraday_range * rng.uniform(0.3, 0.7), 2)
+        open_price = round(close - intraday_range * rng.uniform(-0.5, 0.5), 2)
+        # Synthetic volume: log-normal, higher on big moves.
+        vol_scale = 1.0 + abs(shock) * 50.0
+        volume = round(max(1.0, rng.lognormvariate(12.0, 0.5)) * vol_scale, 2)
+        typical = (high + low + close) / 3.0
+        vwap = typical  # for a single bar, VWAP ≈ typical price
+        points.append({
+            "date": start + timedelta(days=i),
+            "open": round(open_price, 2),
+            "high": round(high, 2),
+            "low": round(low, 2),
+            "close": close,
+            "volume": volume,
+            "vwap": round(vwap, 2),
+        })
     return points
 
 
@@ -86,7 +108,6 @@ def synthetic_series_tf(
     if timeframe not in TIMEFRAMES:
         raise KeyError(f"Unknown timeframe {timeframe!r}. Available: {list(TIMEFRAMES)}")
     cfg = TIMEFRAMES[timeframe]
-    # Build a flat list of bar offsets in minutes from midnight.
     if "minutes" in cfg:
         bar_offsets_min = cfg["minutes"]
     else:
@@ -99,20 +120,40 @@ def synthetic_series_tf(
     price = start_price
     points: list[dict] = []
     for i in range(days):
-        # Day-level regime drift (same cycle structure as the daily series).
         day_drift = 0.00035 * math.sin(i * 0.011) + 0.0002 * math.cos(i * 0.0021 * 20)
         day0 = start + timedelta(days=i)
         for m in bar_offsets_min:
-            # Mild intraday volatility pattern, peaking mid-afternoon UTC.
             vol_mult = 1.0 + 0.3 * math.sin(2.0 * math.pi * (m / 60.0 - 8) / 24.0)
             shock = rng.gauss(0.0, per_bar_vol * vol_mult)
             price *= math.exp(day_drift / bars_per_day + shock)
-            points.append({"date": day0 + timedelta(minutes=m), "close": round(price, 2)})
+            close = round(price, 2)
+            # Synthetic OHLC for each bar.
+            intraday_range = close * per_bar_vol * vol_mult * rng.uniform(0.3, 1.0)
+            high = round(close + intraday_range * rng.uniform(0.2, 0.5), 2)
+            low = round(close - intraday_range * rng.uniform(0.2, 0.5), 2)
+            open_price = round(close - intraday_range * rng.uniform(-0.4, 0.4), 2)
+            volume = round(max(1.0, rng.lognormvariate(10.0, 0.6)), 2)
+            typical = (high + low + close) / 3.0
+            vwap = typical
+            points.append({
+                "date": day0 + timedelta(minutes=m),
+                "open": round(open_price, 2),
+                "high": round(high, 2),
+                "low": round(low, 2),
+                "close": close,
+                "volume": volume,
+                "vwap": round(vwap, 2),
+            })
     return points
 
 
 def load_csv(path: str) -> list[dict]:
-    """Load a CSV with date,close columns. Raises ValueError on bad input."""
+    """Load a CSV with date,close columns. Raises ValueError on bad input.
+
+    Supports optional OHLC and volume columns (high, low, open, volume).
+    When volume is present, VWAP is computed from typical price; when
+    not, VWAP falls back to close.
+    """
     rows: list[dict] = []
     with open(path, newline="", encoding="utf-8-sig") as fh:
         reader = csv.DictReader(fh)
@@ -121,15 +162,37 @@ def load_csv(path: str) -> list[dict]:
         fields = [f.strip().lower() for f in reader.fieldnames]
         if "date" not in fields or "close" not in fields:
             raise ValueError("CSV must contain 'date' and 'close' columns")
-        di, ci = fields.index("date"), fields.index("close")
+        di = fields.index("date")
+        ci = fields.index("close")
+        hi = fields.index("high") if "high" in fields else None
+        li = fields.index("low") if "low" in fields else None
+        oi = fields.index("open") if "open" in fields else None
+        vi = fields.index("volume") if "volume" in fields else None
         for row in reader:
-            raw_date, raw_close = row[reader.fieldnames[di]], row[reader.fieldnames[ci]]
+            raw_date = row[reader.fieldnames[di]]
+            raw_close = row[reader.fieldnames[ci]]
             try:
                 d = datetime.fromisoformat(raw_date.strip())
-                price = float(raw_close.strip())
+                close = float(raw_close.strip())
             except (ValueError, AttributeError) as exc:
                 raise ValueError(f"Bad row: {raw_date!r}, {raw_close!r}") from exc
-            rows.append({"date": d, "close": price})
+            high = float(row[reader.fieldnames[hi]].strip()) if hi is not None else close
+            low = float(row[reader.fieldnames[li]].strip()) if li is not None else close
+            open_price = float(row[reader.fieldnames[oi]].strip()) if oi is not None else close
+            volume = float(row[reader.fieldnames[vi]].strip()) if vi is not None else 1.0
+            if volume <= 0:
+                volume = 1.0
+            typical = (high + low + close) / 3.0
+            vwap = typical
+            rows.append({
+                "date": d,
+                "open": round(open_price, 2),
+                "high": round(high, 2),
+                "low": round(low, 2),
+                "close": round(close, 2),
+                "volume": round(volume, 2),
+                "vwap": round(vwap, 2),
+            })
     rows.sort(key=lambda r: r["date"])
     if not rows:
         raise ValueError("CSV contained no data rows")

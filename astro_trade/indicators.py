@@ -52,6 +52,38 @@ def swing_high_low(values: list[float], lookback: int = 60) -> tuple[float, floa
     return max(window), min(window)
 
 
+def vwap(bars: list[dict], lookback: int = 20) -> float | None:
+    """Volume-weighted average price over the last `lookback` bars.
+
+    Each bar dict should have 'high', 'low', 'close', and 'volume'
+    keys. Typical price = (high + low + close) / 3. VWAP is the
+    volume-weighted average of typical prices.
+
+    Falls back to a simple average of close prices if volume data
+    is unavailable (volume <= 0 or missing keys).
+    """
+    window = bars[-lookback:] if len(bars) >= lookback else bars
+    if not window:
+        return None
+    num = 0.0
+    den = 0.0
+    for bar in window:
+        h = bar.get("high", bar.get("close", 0.0))
+        l = bar.get("low", bar.get("close", 0.0))
+        c = bar.get("close", 0.0)
+        v = bar.get("volume", 0.0)
+        typical = (h + l + c) / 3.0
+        if v > 0:
+            num += typical * v
+            den += v
+        else:
+            num += typical
+            den += 1.0
+    if den == 0:
+        return None
+    return num / den
+
+
 # Fibonacci retracement/extension ratios.
 FIB_RATIOS = (0.0, 0.236, 0.382, 0.5, 0.618, 0.786, 1.0, 1.618)
 
