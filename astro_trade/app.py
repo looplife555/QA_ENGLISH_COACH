@@ -428,6 +428,11 @@ HTML_PAGE = """<!doctype html>
   .trades-wrap .trades-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
   .trades-wrap .trades-head h3 { margin: 0; font-size: 13px; font-weight: 600; color: var(--fg); }
   .trades-wrap .trades-head .count { font-size: 12px; color: var(--mut); }
+  .trades-wrap .trades-stats { display: flex; gap: 16px; flex-wrap: wrap; }
+  .trades-wrap .trades-stats .stat { font-size: 12px; color: var(--mut); }
+  .trades-wrap .trades-stats .stat b { color: var(--fg); font-weight: 600; }
+  .trades-wrap .trades-stats .stat.pnl-pos b { color: var(--green); }
+  .trades-wrap .trades-stats .stat.pnl-neg b { color: var(--red); }
   .trades-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
   .trades-table th { color: var(--mut); font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: .03em; padding: 6px 8px; text-align: right; border-bottom: 1px solid var(--line); white-space: nowrap; }
   .trades-table th:first-child, .trades-table td:first-child { text-align: center; width: 30px; }
@@ -886,7 +891,7 @@ function renderTrades() {
   const rep = DATA.report;
   const s = (rep.combined && rep.combined.name === selected) ? rep.combined
             : rep.strategies.find(x => x.name === selected);
-  const panel = $("#tradesPanel"), body = $("#tradesBody"), title = $("#tradesTitle");
+  const panel = $("tradesPanel"), body = $("tradesBody"), title = $("tradesTitle");
   if (!s) { panel.style.display = "none"; return; }
   panel.style.display = "";
   title.textContent = "Trades · " + s.label;
@@ -896,37 +901,58 @@ function renderTrades() {
     body.innerHTML = "<div class='trades-empty'>No trades for this strategy in the selected period.</div>";
     return;
   }
-  body.innerHTML = `
-    <div class="trades-wrap">
-      <div class="trades-head">
-        <h3>${trades.length} trades · ${esc(tf)} timeframe</h3>
-        <span class="count">Entry / Exit dates in UTC</span>
-      </div>
-      <table class="trades-table">
-        <thead><tr>
-          <th>#</th><th>Entry Date</th><th>Exit Date</th><th>TF</th>
-          <th>Buy Price</th><th>Sell Price</th><th>Return %</th>
-          <th>P&amp;L</th><th>Bars</th><th>Entry Conf</th>
-          <th>Exit Conf</th><th>Reason</th>
-        </tr></thead>
-        <tbody>${trades.map((t, i) => `
-          <tr>
-            <td>${i + 1}</td>
-            <td>${esc(t.entry_date || "—")}</td>
-            <td>${esc(t.exit_date || "—")}</td>
-            <td>${esc(t.timeframe || tf)}</td>
-            <td>${t.entry_price != null ? t.entry_price.toFixed(2) : "—"}</td>
-            <td>${t.exit_price != null ? t.exit_price.toFixed(2) : "—"}</td>
-            <td class="${(t.return_pct || 0) >= 0 ? "pos" : "neg"}">${fmtPct(t.return_pct)}</td>
-            <td class="${(t.pnl || 0) >= 0 ? "pnl-pos" : "pnl-neg"}">${t.pnl != null ? (t.pnl >= 0 ? "+" : "") + t.pnl.toFixed(2) : "—"}</td>
-            <td>${t.bars_held || 0}</td>
-            <td>${t.entry_confidence ? t.entry_confidence.toFixed(2) : "—"}</td>
-            <td>${t.exit_confidence ? t.exit_confidence.toFixed(2) : "—"}</td>
-            <td style="white-space:normal;max-width:280px" class="muted">${esc(t.reason || "—")}</td>
-          </tr>`).join("")}
-        </tbody>
-      </table>
-    </div>`;
+  const wins = trades.filter(t => (t.return_pct || 0) > 0).length;
+  const avgRet = trades.reduce((a, t) => a + (t.return_pct || 0), 0) / trades.length;
+  const totalPnl = trades.reduce((a, t) => a + (t.pnl || 0), 0);
+  const totalBars = trades.reduce((a, t) => a + (t.bars_held || 0), 0);
+  const emdash = '—';
+  const fmtTs = (ts) => ts ? esc(ts) : emdash;
+  const fmtPrice = (v) => v != null ? v.toFixed(2) : emdash;
+  let rowsHtml = '';
+  for (let i = 0; i < trades.length; i++) {
+    const t = trades[i];
+    const retClass = (t.return_pct || 0) >= 0 ? 'pos' : 'neg';
+    const pnlClass = (t.pnl || 0) >= 0 ? 'pnl-pos' : 'pnl-neg';
+    const pnlStr = t.pnl != null ? (t.pnl >= 0 ? '+' : '') + t.pnl.toFixed(2) : emdash;
+    rowsHtml += '<tr>'
+      + '<td>' + (i + 1) + '</td>'
+      + '<td>' + esc(t.entry_date || emdash) + '</td>'
+      + '<td>' + fmtTs(t.entry_timestamp) + '</td>'
+      + '<td>' + esc(t.exit_date || emdash) + '</td>'
+      + '<td>' + fmtTs(t.exit_timestamp) + '</td>'
+      + '<td>' + esc(t.timeframe || tf) + '</td>'
+      + '<td>' + fmtPrice(t.entry_price) + '</td>'
+      + '<td>' + fmtPrice(t.exit_price) + '</td>'
+      + '<td class="' + retClass + '">' + fmtPct(t.return_pct) + '</td>'
+      + '<td class="' + pnlClass + '">' + pnlStr + '</td>'
+      + '<td>' + (t.bars_held || 0) + '</td>'
+      + '<td>' + (t.entry_confidence ? t.entry_confidence.toFixed(2) : emdash) + '</td>'
+      + '<td>' + (t.exit_confidence ? t.exit_confidence.toFixed(2) : emdash) + '</td>'
+      + '<td style="white-space:normal;max-width:240px" class="muted">' + esc(t.reason || emdash) + '</td>'
+      + '</tr>';
+  }
+  const pnlStatClass = totalPnl >= 0 ? 'pnl-pos' : 'pnl-neg';
+  body.innerHTML = '<div class="trades-wrap">'
+    + '  <div class="trades-head">'
+    + '    <h3>' + trades.length + ' trades · ' + esc(tf) + ' timeframe</h3>'
+    + '    <div class="trades-stats">'
+    + '      <span class="stat"><b>' + wins + '/' + trades.length + '</b> wins</span>'
+    + '      <span class="stat"><b>' + avgRet.toFixed(1) + '%</b> avg return</span>'
+    + '      <span class="stat ' + pnlStatClass + '"><b>' + (totalPnl >= 0 ? '+' : '') + totalPnl.toFixed(2) + '</b> total P&amp;L</span>'
+    + '      <span class="stat"><b>' + totalBars + '</b> bars held</span>'
+    + '    </div>'
+    + '  </div>'
+    + '  <table class="trades-table">'
+    + '    <thead><tr>'
+    + '      <th>#</th><th>Entry Date</th><th>Entry Time (UTC)</th>'
+    + '      <th>Exit Date</th><th>Exit Time (UTC)</th><th>TF</th>'
+    + '      <th>Buy Price</th><th>Sell Price</th><th>Return %</th>'
+    + '      <th>P&amp;L</th><th>Bars</th><th>Entry Conf</th>'
+    + '      <th>Exit Conf</th><th>Reason</th>'
+    + '    </tr></thead>'
+    + '    <tbody>' + rowsHtml + '</tbody>'
+    + '  </table>'
+    + '</div>';
 }
 
 function draw() {
