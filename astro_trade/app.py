@@ -104,15 +104,26 @@ def api_backtest(dataset: str = "btc", fee: float = 10.0,
     fee = max(0.0, min(10000.0, fee))
     if tf not in TIMEFRAMES:
         return JSONResponse({"error": f"Unknown timeframe {tf!r}"}, status_code=400)
+    # Parse start/end dates (applicable to all modes and dataset types).
+    start_dt = None
+    end_dt = None
+    if start:
+        try:
+            start_dt = datetime.fromisoformat(start)
+        except ValueError:
+            return JSONResponse({"error": "Bad start date format, use ISO (YYYY-MM-DD)"}, status_code=400)
+    if end:
+        try:
+            end_dt = datetime.fromisoformat(end)
+        except ValueError:
+            return JSONResponse({"error": "Bad end date format, use ISO (YYYY-MM-DD)"}, status_code=400)
+
     if mode == "historical":
         if dataset in LIVE_COINS:
-            try:
-                start_dt = (datetime.fromisoformat(start) if start
-                            else datetime.now(timezone.utc) - timedelta(days=90))
-                end_dt = (datetime.fromisoformat(end) if end
-                          else datetime.now(timezone.utc))
-            except ValueError:
-                return JSONResponse({"error": "Bad date format, use ISO (YYYY-MM-DD)"}, status_code=400)
+            if start_dt is None:
+                start_dt = datetime.now(timezone.utc) - timedelta(days=90)
+            if end_dt is None:
+                end_dt = datetime.now(timezone.utc)
             prices = fetch_historical_series(dataset, tf, start_dt, end_dt)
         elif dataset in DATASETS:
             cfg = DATASETS[dataset]
@@ -136,6 +147,20 @@ def api_backtest(dataset: str = "btc", fee: float = 10.0,
             prices = _uploads[dataset]
         else:
             return JSONResponse({"error": f"Unknown dataset {dataset!r}"}, status_code=400)
+
+    # Apply date-range filtering to ALL dataset types (synthetic, live,
+    # uploaded).  This lets users test any sub-period of a multi-year
+    # dataset, and prevents "future" trades from appearing when the
+    # synthetic series spans years ahead.
+    if start_dt is not None or end_dt is not None:
+        filtered: list[dict] = []
+        for p in prices:
+            if start_dt is not None and p["date"] < start_dt:
+                continue
+            if end_dt is not None and p["date"] > end_dt:
+                continue
+            filtered.append(p)
+        prices = filtered
 
     # Fresh strategies for every run (they are stateful).
     strategies = default_strategies()
@@ -542,9 +567,9 @@ HTML_PAGE = """<!doctype html>
             <option value="1d" selected>Daily</option>
           </select>
         </label>
-        <label class="ctl" id="startDateWrap" style="display:none">Start
+        <label class="ctl">Start Date
           <input id="startDate" type="date"></label>
-        <label class="ctl" id="endDateWrap" style="display:none">End
+        <label class="ctl">End Date
           <input id="endDate" type="date"></label>
         <label class="ctl">Fee (bps) <input id="fee" type="number" value="10" min="0" max="200"></label>
         <button id="run">Run backtest</button>
@@ -804,17 +829,16 @@ function item(label, value) {
 }
 
 function toggleMode() {
-  const historical = $("mode").value === "historical";
-  $("startDateWrap").style.display = historical ? "flex" : "none";
-  $("endDateWrap").style.display = historical ? "flex" : "none";
-  if (historical) {
-    if (!$("startDate").value) {
-      const d = new Date(); d.setDate(d.getDate() - 90);
-      $("startDate").value = d.toISOString().slice(0, 10);
-    }
-    if (!$("endDate").value) {
-      $("endDate").value = new Date().toISOString().slice(0, 10);
-    }
+  // Date range inputs are always visible — they apply to every dataset
+  // type (synthetic, live, uploaded) in both live and historical modes.
+  const startInput = $("startDate");
+  const endInput = $("endDate");
+  if (!startInput.value) {
+    const d = new Date(); d.setDate(d.getDate() - 90);
+    startInput.value = d.toISOString().slice(0, 10);
+  }
+  if (!endInput.value) {
+    endInput.value = new Date().toISOString().slice(0, 10);
   }
 }
 
@@ -830,12 +854,11 @@ async function run() {
       mode: mode,
       tf: tf,
     });
-    if (mode === "historical") {
-      const sv = $("startDate").value;
-      const ev = $("endDate").value;
-      if (sv) params.set("start", sv + "T00:00:00");
-      if (ev) params.set("end", ev + "T23:59:59");
-    }
+    // Date range applies to all modes and dataset types.
+    const sv = $("startDate").value;
+    const ev = $("endDate").value;
+    if (sv) params.set("start", sv + "T00:00:00");
+    if (ev) params.set("end", ev + "T23:59:59");
     const r = await fetch(`/api/backtest?${params.toString()}`);
     const d = await r.json();
     if (d.error) throw new Error(d.error);
