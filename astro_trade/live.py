@@ -103,6 +103,15 @@ BYBIT_V5_BASE = "https://api.bybit.com"
 COINBASE_SPOT_BASE = "https://api.exchange.coinbase.com/spot"
 KRAKEN_TICKER_BASE = "https://api.kraken.com/0/public/Ticker"
 
+# Additional sources for better global reach (incl. India).
+BINANCE_COM_BASE = "https://api.binance.com"
+WAZIRX_BASE = "https://api.wazirx.com/api/v2"
+BITFINEX_BASE = "https://api.bitfinex.com/v2"
+MEXC_BASE = "https://api.mexc.com/api/v3"
+KUCOIN_BASE = "https://api.kucoin.com/api/v1"
+GATEIO_BASE = "https://api.gateio.ws/api/v4"
+CRYPTOCOMPARE_BASE = "https://min-api.cryptocompare.com/data"
+
 # Maps AstroTrade timeframe keys to Bybit kline intervals.
 BYBIT_INTERVALS = {"5m": "5", "15m": "15", "30m": "30", "1h": "60", "4h": "240", "1d": "D"}
 
@@ -172,6 +181,56 @@ LIVE_COINS: dict[str, dict] = {
         "symbol": "LTCUSDT", "okx_symbol": "LTC-USDT", "name": "LTC/USDT",
         "coingecko_id": "litecoin", "kraken": "LTCUSD", "coinbase": "LTC-USD",
         "coinlore": "5", "coinpaprika": "ltc-litecoin", "bybit": "LTCUSDT", "default_price": 80.0,
+    },
+    "shib_live": {
+        "symbol": "SHIBUSDT", "okx_symbol": "SHIB-USDT", "name": "SHIB/USDT",
+        "coingecko_id": "shiba-inu", "kraken": "SHIBUSD", "coinbase": "SHIB-USD",
+        "coinlore": "4479", "coinpaprika": "shiba-inu", "bybit": "SHIBUSDT", "default_price": 0.000025,
+    },
+    "uni_live": {
+        "symbol": "UNIUSDT", "okx_symbol": "UNI-USDT", "name": "UNI/USDT",
+        "coingecko_id": "uniswap", "kraken": "UNIUSD", "coinbase": "UNI-USD",
+        "coinlore": "10258", "coinpaprika": "uniswap", "bybit": "UNIUSDT", "default_price": 9.0,
+    },
+    "atom_live": {
+        "symbol": "ATOMUSDT", "okx_symbol": "ATOM-USDT", "name": "ATOM/USDT",
+        "coingecko_id": "cosmos", "kraken": "ATOMUSD", "coinbase": "ATOM-USD",
+        "coinlore": "4795", "coinpaprika": "cosmos", "bybit": "ATOMUSDT", "default_price": 8.0,
+    },
+    "algo_live": {
+        "symbol": "ALGOUSDT", "okx_symbol": "ALGO-USDT", "name": "ALGO/USDT",
+        "coingecko_id": "algorand", "kraken": "ALGOUSD", "coinbase": "ALGO-USD",
+        "coinlore": "11619", "coinpaprika": "algorand", "bybit": "ALGOUSDT", "default_price": 0.18,
+    },
+    "xlm_live": {
+        "symbol": "XLMUSDT", "okx_symbol": "XLM-USDT", "name": "XLM/USDT",
+        "coingecko_id": "stellar", "kraken": "XLMUSD", "coinbase": "XLM-USD",
+        "coinlore": "1125", "coinpaprika": "stellar", "bybit": "XLMUSDT", "default_price": 0.10,
+    },
+    "icp_live": {
+        "symbol": "ICPUSDT", "okx_symbol": "ICP-USDT", "name": "ICP/USDT",
+        "coingecko_id": "internet-computer", "kraken": "ICPUSD", "coinbase": "ICP-USD",
+        "coinlore": "5726", "coinpaprika": "internet-computer", "bybit": "ICPUSDT", "default_price": 10.0,
+    },
+    "ftm_live": {
+        "symbol": "FTMUSDT", "okx_symbol": "FTM-USDT", "name": "FTM/USDT",
+        "coingecko_id": "fantom", "kraken": "FTMUSD", "coinbase": "FTM-USD",
+        "coinlore": "3381", "coinpaprika": "fantom", "bybit": "FTMUSDT", "default_price": 0.70,
+    },
+    "arb_live": {
+        "symbol": "ARBUSDT", "okx_symbol": "ARB-USDT", "name": "ARB/USDT",
+        "coingecko_id": "arbitrum", "kraken": "ARBUSD", "coinbase": "ARB-USD",
+        "coinlore": "16507", "coinpaprika": "arbitrum", "bybit": "ARBUSDT", "default_price": 1.10,
+    },
+    "op_live": {
+        "symbol": "OPUSDT", "okx_symbol": "OP-USDT", "name": "OP/USDT",
+        "coingecko_id": "optimism", "kraken": "OPUSD", "coinbase": "OP-USD",
+        "coinlore": "16508", "coinpaprika": "optimism", "bybit": "OPUSDT", "default_price": 1.80,
+    },
+    "pepe_live": {
+        "symbol": "PEPEUSDT", "okx_symbol": "PEPE-USDT", "name": "PEPE/USDT",
+        "coingecko_id": "pepe", "kraken": "PEPEUSD", "coinbase": "PEPE-USD",
+        "coinlore": "24700", "coinpaprika": "pepe", "bybit": "PEPEUSDT", "default_price": 0.000001,
     },
 }
 
@@ -823,6 +882,92 @@ def fetch_live_price(dataset_id: str) -> tuple[float, str] | None:
                 if p:
                     return float(p), "Kraken"
     except (ValueError, IndexError, TypeError):
+        pass
+
+    # 7. Binance.com (fallback to main API, not just data mirror)
+    try:
+        url = f"{BINANCE_COM_BASE}/api/v3/ticker/price?symbol={coin['symbol']}"
+        raw = _get_json(url, timeout=8.0)
+        if isinstance(raw, dict):
+            p = raw.get("price")
+            if p:
+                return float(p), "Binance.com"
+    except (ValueError, TypeError):
+        pass
+
+    # 8. WazirX (India-friendly exchange)
+    try:
+        wrx_symbol = coin["symbol"].replace("USDT", "USD")  # BTCUSDT -> BTCUSD
+        url = f"{WAZIRX_BASE}/market-tickers?symbol={wrx_symbol}"
+        raw = _get_json(url, timeout=8.0)
+        if isinstance(raw, dict):
+            data = raw.get("data", {}).get(wrx_symbol, {})
+            p = data.get("last_traded_price")
+            if p:
+                return float(p), "WazirX"
+    except (ValueError, TypeError):
+        pass
+
+    # 9. Bitfinex
+    try:
+        bfx_pair = coin["symbol"].replace("USDT", "USD")  # BTCUSDT -> BTCUSD
+        url = f"{BITFINEX_BASE}/ticker/t{bfx_pair}"
+        raw = _get_json(url, timeout=8.0)
+        if isinstance(raw, list) and len(raw) > 6:
+            p = raw[6]  # LAST_PRICE is index 6
+            if p:
+                return float(p), "Bitfinex"
+    except (ValueError, TypeError, IndexError):
+        pass
+
+    # 10. MEXC
+    try:
+        url = f"{MEXC_BASE}/ticker/price?symbol={coin['symbol']}"
+        raw = _get_json(url, timeout=8.0)
+        if isinstance(raw, dict):
+            p = raw.get("data", {}).get("price")
+            if p:
+                return float(p), "MEXC"
+    except (ValueError, TypeError):
+        pass
+
+    # 11. KuCoin
+    try:
+        url = f"{KUCOIN_BASE}/market/orderbook/level1?symbol={coin['symbol']}"
+        raw = _get_json(url, timeout=8.0)
+        if isinstance(raw, dict):
+            p = raw.get("data", {}).get("price")
+            if p:
+                return float(p), "KuCoin"
+    except (ValueError, TypeError):
+        pass
+
+    # 12. Gate.io
+    try:
+        quote = coin["symbol"].replace("USDT", "USDT")  # keep as-is
+        url = f"{GATEIO_BASE}/spot/tickers?currency_pair={quote}"
+        raw = _get_json(url, timeout=8.0)
+        if isinstance(raw, dict):
+            data = raw.get("data", [{}])
+            p = data[0].get("last")
+            if p:
+                return float(p), "Gate.io"
+    except (ValueError, IndexError, TypeError):
+        pass
+
+    # 13. CryptoCompare
+    try:
+        url = (f"{CRYPTOCOMPARE_BASE}/pricemulti?fsyms={coin['symbol'][:-4]}"
+               f"&tsyms=USD")
+        raw = _get_json(url, timeout=8.0)
+        if isinstance(raw, dict):
+            cc = raw.get("Response", {}).get("Data")
+            if isinstance(cc, dict):
+                for _, v in cc.items():
+                    p = v.get("USD")
+                    if p:
+                        return float(p), "CryptoCompare"
+    except (ValueError, TypeError):
         pass
 
     return None

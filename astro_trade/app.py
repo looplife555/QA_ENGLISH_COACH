@@ -363,6 +363,8 @@ HTML_PAGE = """<!doctype html>
   .src-badge { display:inline-block; padding:1px 8px; border-radius:10px; font-size:11px; font-weight:600; margin-top:2px; }
   .src-badge.live { background:#0a3d2e; color:#00e676; }
   .src-badge.synthetic { background:#4a3a1a; color:#ffb74d; }
+  .coin-item { padding:7px 10px; cursor:pointer; font-size:13px; border-bottom:1px solid var(--line); }
+  .coin-item:hover { background:var(--hover); }
 </style>
 </head>
 <body>
@@ -456,9 +458,16 @@ backtests on synthetic or user-supplied data.</div>
 
   <div id="view-live" style="display:none">
   <div class="panel" id="dirPanel">
-    <div class="controls" style="justify-content:space-between">
+    <div class="controls" style="justify-content:space-between;flex-wrap:wrap;gap:12px">
       <h2 style="margin:0">Live Direction <span class="muted" style="font-weight:400;text-transform:none;letter-spacing:0">· consensus of all strategies on the latest bar</span></h2>
-      <div class="controls">
+      <div class="controls" style="flex-wrap:wrap;gap:8px">
+        <div class="crypto-search" style="position:relative">
+          <input type="text" id="coinSearch" placeholder="Search crypto..." autocomplete="off"
+                 style="width:200px;padding:6px 10px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg);font-size:13px" />
+          <div id="coinDropdown" style="position:absolute;top:100%;left:0;width:200px;max-height:280px;overflow-y:auto;
+               background:var(--panel);border:1px solid var(--line);border-radius:6px;z-index:100;display:none;
+               box-shadow:0 4px 12px rgba(0,0,0,.3)"></div>
+        </div>
         <label class="ctl">TF
           <select id="dirTf">
             <option value="5m">5-minute</option>
@@ -551,7 +560,50 @@ async function init() {
   loadPanchang();
   $(\"dirTf\").addEventListener("change", loadDirection);
   $(\"dirRefresh\").addEventListener("click", loadDirection);
+  // Populate crypto search with live coins only.
+  let _liveCoins = d.datasets.filter(x => x.id.endsWith("_live"));
+  _liveCoinSelected = _liveCoins[0] ? _liveCoins[0].id : "btc_live";
+  populateCoinSearch(_liveCoins);
+  setupCoinSearch();
   await loadDirection();
+}
+
+let _liveCoinSelected = "btc_live";
+
+function populateCoinSearch(coins) {
+  const dd = $(\"coinDropdown\");
+  dd.innerHTML = coins.map(c =>
+    `<div class="coin-item" data-id="${c.id}">${esc(c.name)}</div>`).join("");
+  dd.querySelectorAll(".coin-item").forEach(item =>
+    item.addEventListener("click", () => {
+      _liveCoinSelected = item.dataset.id;
+      $(\"coinSearch\").value = item.textContent;
+      $(\"coinDropdown\").style.display = "none";
+      loadDirection();
+    }));
+}
+
+function setupCoinSearch() {
+  const input = $(\"coinSearch\");
+  const dd = $(\"coinDropdown\");
+  input.addEventListener("focus", () => dd.style.display = "");
+  input.addEventListener("input", () => {
+    const q = input.value.toLowerCase().trim();
+    const items = dd.querySelectorAll(".coin-item");
+    let visible = 0;
+    items.forEach(item => {
+      const match = !q || item.textContent.toLowerCase().includes(q);
+      item.style.display = match ? "" : "none";
+      if (match) visible++;
+    });
+    dd.style.display = visible > 0 ? "" : "none";
+  });
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest(".crypto-search")) dd.style.display = "none";
+  });
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === "Escape") dd.style.display = "none";
+  });
 }
 
 async function loadPanchang() {
@@ -789,7 +841,7 @@ async function loadDirection() {
   body.textContent = "loading live direction…";
   try {
     const tf = $(\"dirTf\").value;
-    const ds = $(\"dataset\").value;
+    const ds = _liveCoinSelected;
     const r = await fetch(`/api/direction?dataset=${encodeURIComponent(ds)}&tf=${tf}&fee=${$("fee").value}`);
     const d = await r.json();
     if (d.error) throw new Error(d.error);
