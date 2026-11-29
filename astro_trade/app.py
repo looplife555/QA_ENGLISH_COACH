@@ -283,193 +283,228 @@ HTML_PAGE = """<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>AstroTrade - Financial Astrology Strategy Lab</title>
 <style>
-  :root { --bg:#0d1117; --panel:#161b22; --line:#2d333b; --fg:#e6edf3; --mut:#8b949e;
-          --green:#3fb950; --red:#f85149; --blue:#58a6ff; --amber:#d29922; --purple:#bc8cff; }
-  * { box-sizing:border-box; }
-  body { margin:0; font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
-         background:var(--bg); color:var(--fg); }
-  header { padding:18px 24px; border-bottom:1px solid var(--line); display:flex;
-           align-items:baseline; gap:14px; flex-wrap:wrap; }
-  header h1 { margin:0; font-size:20px; }
-  header .sub { color:var(--mut); font-size:13px; }
-  .disclaimer { background:#221c0b; border-bottom:1px solid #3a2f10; color:#d29922;
-                padding:8px 24px; font-size:12.5px; }
-  main { max-width:1180px; margin:0 auto; padding:20px 24px 60px; }
-  .panel { background:var(--panel); border:1px solid var(--line); border-radius:10px;
-           padding:16px; margin-bottom:18px; }
-  .panel h2 { margin:0 0 12px; font-size:15px; color:var(--mut); text-transform:uppercase;
-              letter-spacing:.05em; }
-  .controls { display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
-  label.ctl { color:var(--mut); display:flex; align-items:center; gap:6px; }
-  select, input[type=number] { background:#0d1117; color:var(--fg); border:1px solid var(--line);
-        border-radius:6px; padding:6px 10px; font-size:13px; }
-  button { background:var(--blue); border:none; color:#0d1117; font-weight:600; padding:8px 22px;
-           border-radius:6px; cursor:pointer; font-size:14px; }
-  button:disabled { opacity:.5; cursor:wait; }
-  .grid2 { display:grid; grid-template-columns:1fr 300px; gap:18px; }
-  @media (max-width:900px){ .grid2 { grid-template-columns:1fr; } }
-  canvas { width:100%; height:380px; display:block; }
-  table { width:100%; border-collapse:collapse; font-size:13px; }
-  th, td { padding:7px 10px; text-align:right; border-bottom:1px solid var(--line); }
-  th { color:var(--mut); font-weight:600; }
-  th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) { text-align:left; }
-  tr.row { cursor:pointer; }
-  tr.row:hover { background:#1c2129; }
-  tr.sel { background:#1c2433; }
-  .pos { color:var(--green); } .neg { color:var(--red); }
-  .pill { display:inline-block; padding:1px 8px; border-radius:99px; font-size:11.5px; }
-  .pill.bull { background:#12361d; color:var(--green); }
-  .pill.bear { background:#3a1417; color:var(--red); }
-  .pill.neu { background:#21262d; color:var(--mut); }
-  .cal { max-height:380px; overflow:auto; }
-  .cal .ev { padding:7px 4px; border-bottom:1px solid var(--line); font-size:13px; }
-  .cal .d { color:var(--mut); font-size:12px; }
-  .legend { display:flex; gap:16px; flex-wrap:wrap; margin-top:10px; font-size:12px; color:var(--mut); }
-  .legend span::before { content:""; display:inline-block; width:10px; height:10px;
-           border-radius:2px; margin-right:5px; vertical-align:-1px; }
-  .lg-buy::before{background:var(--green)} .lg-sell::before{background:var(--red)}
-  .lg-new::before{background:var(--blue)} .lg-full::before{background:var(--purple)}
-  .lg-retro::before{background:rgba(248,81,73,.35)} .lg-eq::before{background:var(--amber)}
-  #sigList { max-height:300px; overflow:auto; font-size:12.5px; }
-  #sigList .s { padding:5px 4px; border-bottom:1px solid var(--line); }
-  .muted { color:var(--mut); }
-  .err { color:var(--red); }
-  .dir-hero { display:flex; align-items:center; gap:22px; flex-wrap:wrap; }
-  .dir-bullet { font-size:42px; font-weight:800; padding:14px 30px; border-radius:12px;
-                min-width:120px; text-align:center; letter-spacing:.04em; }
-  .dir-buy { background:#12361d; color:var(--green); border:1px solid #1f5130; }
-  .dir-sell { background:#3a1417; color:var(--red); border:1px solid #5a1f24; }
-  .dir-hold { background:#21262d; color:var(--mut); border:1px solid var(--line); }
-  .dir-meta { display:flex; flex-direction:column; gap:4px; }
-  .dir-meta .big { font-size:20px; font-weight:700; }
-  .dir-stats { display:flex; gap:18px; flex-wrap:wrap; margin-left:auto; }
-  .dir-stat { text-align:center; }
-  .dir-stat .n { font-size:20px; font-weight:700; }
-  .dir-stat .l { font-size:11px; color:var(--mut); text-transform:uppercase; letter-spacing:.04em; }
-  .pc-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(140px,1fr)); gap:8px 16px;
-             margin-top:14px; }
-  .pc-grid .k { font-size:11.5px; color:var(--mut); }
-  .pc-grid .v { font-weight:600; }
-  .pill-sm { display:inline-block; padding:1px 7px; border-radius:99px; font-size:11px; }
-  .pill-sm.buy { background:#12361d; color:var(--green); }
-  .pill-sm.sell { background:#3a1417; color:var(--red); }
-  .pill-sm.hold { background:#21262d; color:var(--mut); }
-  .reason { color:var(--mut); font-size:12.5px; }
-  .tabs { display:flex; gap:0; margin-bottom:18px; border-bottom:1px solid var(--line); }
-  .tab { padding:10px 28px; cursor:pointer; font-size:14px; font-weight:600;
-         color:var(--mut); border-bottom:2px solid transparent; transition:color .15s; }
-  .tab:hover { color:var(--fg); }
-  .tab.active { color:var(--blue); border-bottom-color:var(--blue); }
-  .src-badge { display:inline-block; padding:1px 8px; border-radius:10px; font-size:11px; font-weight:600; margin-top:2px; }
-  .src-badge.live { background:#0a3d2e; color:#00e676; }
-  .src-badge.synthetic { background:#4a3a1a; color:#ffb74d; }
-  .coin-item { padding:7px 10px; cursor:pointer; font-size:13px; border-bottom:1px solid var(--line); }
-  .coin-item:hover { background:var(--hover); }
+  :root {
+    --bg: #0d1117; --panel: #161b22; --panel2: #1c2128; --line: #2d333b;
+    --fg: #e6edf3; --mut: #8b949e; --green: #3fb950; --red: #f85149;
+    --blue: #58a6ff; --amber: #d29922; --purple: #bc8cff; --radius: 10px;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg); color: var(--fg); min-height: 100vh;
+  }
+  /* Header */
+  header {
+    padding: 16px 28px; border-bottom: 1px solid var(--line);
+    display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
+    background: var(--panel);
+  }
+  header h1 { margin: 0; font-size: 19px; font-weight: 700; }
+  header .sub { color: var(--mut); font-size: 13px; }
+  .disclaimer {
+    background: #221c0b; border-bottom: 1px solid #3a2f10;
+    color: #d29922; padding: 7px 28px; font-size: 12.5px;
+  }
+  /* Layout container */
+  .container { max-width: 1280px; margin: 0 auto; padding: 20px 28px 60px; }
+
+  /* Tabs */
+  .tabs {
+    display: flex; gap: 0; margin-bottom: 20px;
+    border-bottom: 2px solid var(--line);
+  }
+  .tab {
+    padding: 11px 32px; cursor: pointer; font-size: 14px; font-weight: 600;
+    color: var(--mut); border-bottom: 2px solid transparent;
+    transition: color .15s, border-color .15s; margin-bottom: -2px;
+  }
+  .tab:hover { color: var(--fg); }
+  .tab.active { color: var(--blue); border-bottom-color: var(--blue); }
+
+  /* Panels */
+  .panel {
+    background: var(--panel); border: 1px solid var(--line);
+    border-radius: var(--radius); padding: 18px; margin-bottom: 16px;
+  }
+  .panel h2 {
+    margin: 0 0 14px; font-size: 14px; color: var(--mut);
+    text-transform: uppercase; letter-spacing: .05em; font-weight: 600;
+  }
+  .panel h2 .muted { text-transform: none; letter-spacing: 0; font-weight: 400; }
+
+  /* Controls */
+  .controls {
+    display: flex; gap: 12px; flex-wrap: wrap; align-items: center;
+  }
+  label.ctl {
+    color: var(--mut); display: flex; align-items: center; gap: 6px;
+    font-size: 13px; white-space: nowrap;
+  }
+  select, input[type=number], input[type=text], input[type=date] {
+    background: var(--bg); color: var(--fg); border: 1px solid var(--line);
+    border-radius: 6px; padding: 6px 10px; font-size: 13px;
+    outline: none; transition: border-color .15s;
+  }
+  select:focus, input:focus { border-color: var(--blue); }
+  button {
+    background: var(--blue); border: none; color: #0d1117;
+    font-weight: 600; padding: 8px 22px; border-radius: 6px;
+    cursor: pointer; font-size: 14px; transition: opacity .15s;
+  }
+  button:hover { opacity: .85; }
+  button:disabled { opacity: .4; cursor: wait; }
+
+  /* Grid layouts */
+  .grid2 { display: grid; grid-template-columns: 1fr 320px; gap: 16px; }
+  .grid2-wide { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  @media (max-width: 900px) {
+    .grid2, .grid2-wide { grid-template-columns: 1fr; }
+  }
+
+  /* Canvas — use CSS to set display size, JS sets internal resolution */
+  canvas { width: 100%; display: block; border-radius: 6px; }
+  #chart { height: 380px; }
+  #liveChart { height: 240px; }
+
+  /* Tables */
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { padding: 8px 12px; text-align: right; border-bottom: 1px solid var(--line); }
+  th { color: var(--mut); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: .03em; }
+  th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) { text-align: left; }
+  tr.row { cursor: pointer; transition: background .12s; }
+  tr.row:hover { background: var(--panel2); }
+  tr.sel { background: #1c2433; }
+
+  /* Colors */
+  .pos { color: var(--green); } .neg { color: var(--red); }
+  .muted { color: var(--mut); } .err { color: var(--red); }
+
+  /* Pills */
+  .pill { display: inline-block; padding: 2px 9px; border-radius: 99px; font-size: 11.5px; font-weight: 600; }
+  .pill.bull { background: #12361d; color: var(--green); }
+  .pill.bear { background: #3a1417; color: var(--red); }
+  .pill.neu { background: var(--panel2); color: var(--mut); }
+  .pill-sm { display: inline-block; padding: 1px 7px; border-radius: 99px; font-size: 11px; font-weight: 600; }
+  .pill-sm.buy { background: #12361d; color: var(--green); }
+  .pill-sm.sell { background: #3a1417; color: var(--red); }
+  .pill-sm.hold { background: var(--panel2); color: var(--mut); }
+
+  /* Legend */
+  .legend {
+    display: flex; gap: 16px; flex-wrap: wrap; margin-top: 10px;
+    font-size: 12px; color: var(--mut);
+  }
+  .legend span::before {
+    content: ""; display: inline-block; width: 10px; height: 10px;
+    border-radius: 2px; margin-right: 5px; vertical-align: -1px;
+  }
+  .lg-buy::before { background: var(--green); }
+  .lg-sell::before { background: var(--red); }
+  .lg-new::before { background: var(--blue); }
+  .lg-full::before { background: var(--purple); }
+  .lg-retro::before { background: rgba(248,81,73,.35); }
+  .lg-eq::before { background: var(--amber); }
+
+  /* Calendar */
+  .cal { max-height: 380px; overflow-y: auto; }
+  .cal::-webkit-scrollbar { width: 6px; }
+  .cal::-webkit-scrollbar-thumb { background: var(--line); border-radius: 3px; }
+  .cal .ev { padding: 8px 4px; border-bottom: 1px solid var(--line); font-size: 13px; }
+  .cal .d { color: var(--mut); font-size: 12px; }
+
+  /* Signals list */
+  #sigList { max-height: 300px; overflow-y: auto; font-size: 12.5px; }
+  #sigList::-webkit-scrollbar { width: 6px; }
+  #sigList::-webkit-scrollbar-thumb { background: var(--line); border-radius: 3px; }
+  #sigList .s { padding: 6px 4px; border-bottom: 1px solid var(--line); }
+
+  /* Direction hero */
+  .dir-hero {
+    display: flex; align-items: center; gap: 24px; flex-wrap: wrap;
+  }
+  .dir-bullet {
+    font-size: 40px; font-weight: 800; padding: 14px 32px;
+    border-radius: 12px; min-width: 130px; text-align: center;
+    letter-spacing: .04em;
+  }
+  .dir-buy { background: #12361d; color: var(--green); border: 1px solid #1f5130; }
+  .dir-sell { background: #3a1417; color: var(--red); border: 1px solid #5a1f24; }
+  .dir-hold { background: var(--panel2); color: var(--mut); border: 1px solid var(--line); }
+  .dir-meta { display: flex; flex-direction: column; gap: 5px; flex: 1; min-width: 200px; }
+  .dir-meta .big { font-size: 19px; font-weight: 700; }
+  .dir-stats { display: flex; gap: 20px; flex-wrap: wrap; }
+  .dir-stat { text-align: center; }
+  .dir-stat .n { font-size: 22px; font-weight: 700; }
+  .dir-stat .l { font-size: 11px; color: var(--mut); text-transform: uppercase; letter-spacing: .04em; }
+
+  /* Source badge */
+  .src-badge {
+    display: inline-block; padding: 2px 9px; border-radius: 10px;
+    font-size: 11px; font-weight: 600;
+  }
+  .src-badge.live { background: #0a3d2e; color: #00e676; }
+  .src-badge.synthetic { background: #4a3a1a; color: #ffb74d; }
+
+  /* Panchang grid */
+  .pc-grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 10px 18px; margin-top: 14px;
+  }
+  .pc-grid .k { font-size: 11.5px; color: var(--mut); }
+  .pc-grid .v { font-weight: 600; }
+
+  /* Crypto search */
+  .crypto-search { position: relative; }
+  .coin-item {
+    padding: 8px 12px; cursor: pointer; font-size: 13px;
+    border-bottom: 1px solid var(--line);
+  }
+  .coin-item:hover { background: var(--panel2); }
+
+  /* Status */
+  #status { font-size: 13px; }
+
+  /* Responsive */
+  @media (max-width: 600px) {
+    .container { padding: 12px 16px 40px; }
+    header { padding: 12px 16px; }
+    .dir-hero { flex-direction: column; align-items: flex-start; }
+    .dir-stats { width: 100%; justify-content: space-between; }
+  }
 </style>
 </head>
 <body>
 <header>
-  <h1>🔮 AstroTrade</h1>
+  <h1>AstroTrade</h1>
   <span class="sub">Financial-astrology strategy lab for crypto markets</span>
 </header>
-<div class="disclaimer">⚠️ Educational/experimental only. Financial astrology is not a
-scientific trading method and nothing here is financial advice. Results are
-backtests on synthetic or user-supplied data.</div>
+<div class="disclaimer">⚠️ Educational/experimental only. Financial astrology is not a verified trading method. Not financial advice.</div>
 
+<div class="container">
 <div class="tabs">
   <div class="tab active" id="tabBacktest">📊 Backtest</div>
   <div class="tab" id="tabLive">⚡ Live Feed</div>
 </div>
 
 <main>
+  <!-- ===================== BACKTEST VIEW ===================== -->
   <div id="view-backtest">
-  <div class="panel">
-    <div class="controls">
-      <label class="ctl">Mode
-        <select id="mode">
-          <option value="live">Live (current data)</option>
-          <option value="historical">Historical (date range)</option>
-        </select>
-      </label>
-      <label class="ctl">Dataset
-        <select id="dataset"></select>
-      </label>
-      <label class="ctl">Timeframe
-        <select id="tf">
-          <option value="5m">5-minute</option>
-          <option value="15m">15-minute</option>
-          <option value="30m">30-minute</option>
-          <option value="1h">Hourly</option>
-          <option value="4h">4-hour</option>
-          <option value="1d" selected>Daily</option>
-        </select>
-      </label>
-      <label class="ctl" id="startDateWrap" style="display:none">Start
-        <input id="startDate" type="date"></label>
-      <label class="ctl" id="endDateWrap" style="display:none">End
-        <input id="endDate" type="date"></label>
-      <label class="ctl">Fee (bps) <input id="fee" type="number" value="10" min="0" max="200"></label>
-      <button id="run">Run backtest</button>
-      <span id="status" class="muted"></span>
-    </div>
-    <div class="controls" style="margin-top:12px">
-      <label class="ctl">Main chart
-        <select id="view">
-          <option value="price">Price + combined signals</option>
-          <option value="equity">Equity curves</option>
-        </select>
-      </label>
-      <label class="ctl"><input type="checkbox" id="showRetro" checked> Mercury retrograde bands</label>
-      <label class="ctl"><input type="checkbox" id="showPhases" checked> Moon phase markers</label>
-    </div>
-  </div>
-  <div class="grid2">
     <div class="panel">
-      <h2>Chart</h2>
-      <canvas id="chart" width="1100" height="380"></canvas>
-      <div class="legend">
-        <span class="lg-buy">BUY</span><span class="lg-sell">SELL</span>
-        <span class="lg-new">New Moon</span><span class="lg-full">Full Moon</span>
-        <span class="lg-retro">Mercury retrograde</span><span class="lg-eq">Equity</span>
-      </div>
-    </div>
-    <div class="panel">
-      <h2>Astro calendar</h2>
-      <div class="cal" id="calendar"></div>
-    </div>
-  </div>
-
-  <div class="panel">
-    <h2>Strategy performance <span class="muted" style="text-transform:none">(click a row to see its signals)</span></h2>
-    <table>
-      <thead><tr>
-        <th>Strategy</th><th>Description</th><th>Return %</th><th>CAGR %</th>
-        <th>Max DD %</th><th>Sharpe</th><th>Trades</th><th>Win %</th>
-      </tr></thead>
-      <tbody id="stratRows"></tbody>
-    </table>
-  </div>
-
-  <div class="panel">
-    <h2 id="sigTitle">Signals</h2>
-    <div id="sigList" class="muted">Run a backtest, then click a strategy row.</div>
-  </div>
-  </div><!-- /view-backtest -->
-
-  <div id="view-live" style="display:none">
-  <div class="panel" id="dirPanel">
-    <div class="controls" style="justify-content:space-between;flex-wrap:wrap;gap:12px">
-      <h2 style="margin:0">Live Direction <span class="muted" style="font-weight:400;text-transform:none;letter-spacing:0">· consensus of all strategies on the latest bar</span></h2>
-      <div class="controls" style="flex-wrap:wrap;gap:8px">
-        <div class="crypto-search" style="position:relative">
-          <input type="text" id="coinSearch" placeholder="Search crypto..." autocomplete="off"
-                 style="width:200px;padding:6px 10px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg);font-size:13px" />
-          <div id="coinDropdown" style="position:absolute;top:100%;left:0;width:200px;max-height:280px;overflow-y:auto;
-               background:var(--panel);border:1px solid var(--line);border-radius:6px;z-index:100;display:none;
-               box-shadow:0 4px 12px rgba(0,0,0,.3)"></div>
-        </div>
-        <label class="ctl">TF
-          <select id="dirTf">
+      <h2>Controls</h2>
+      <div class="controls">
+        <label class="ctl">Mode
+          <select id="mode">
+            <option value="live">Live (current data)</option>
+            <option value="historical">Historical (date range)</option>
+          </select>
+        </label>
+        <label class="ctl">Dataset
+          <select id="dataset"></select>
+        </label>
+        <label class="ctl">Timeframe
+          <select id="tf">
             <option value="5m">5-minute</option>
             <option value="15m">15-minute</option>
             <option value="30m">30-minute</option>
@@ -478,40 +513,123 @@ backtests on synthetic or user-supplied data.</div>
             <option value="1d" selected>Daily</option>
           </select>
         </label>
-        <button id="dirRefresh">Refresh direction</button>
+        <label class="ctl" id="startDateWrap" style="display:none">Start
+          <input id="startDate" type="date"></label>
+        <label class="ctl" id="endDateWrap" style="display:none">End
+          <input id="endDate" type="date"></label>
+        <label class="ctl">Fee (bps) <input id="fee" type="number" value="10" min="0" max="200"></label>
+        <button id="run">Run backtest</button>
+        <span id="status" class="muted"></span>
+      </div>
+      <div class="controls" style="margin-top:14px">
+        <label class="ctl">Main chart
+          <select id="view">
+            <option value="price">Price + combined signals</option>
+            <option value="equity">Equity curves</option>
+          </select>
+        </label>
+        <label class="ctl"><input type="checkbox" id="showRetro" checked> Mercury retrograde bands</label>
+        <label class="ctl"><input type="checkbox" id="showPhases" checked> Moon phase markers</label>
       </div>
     </div>
-    <div id="dirBody" style="margin-top:14px" class="muted">Loading live direction…</div>
-  </div>
 
-  <div class="panel">
-    <h2>Live session <span class="muted" style="font-weight:400;text-transform:none;letter-spacing:0">· what every strategy says right now (latest bar)</span></h2>
-    <canvas id="liveChart" width="1100" height="220"></canvas>
-    <div class="legend">
-      <span class="lg-buy">BUY signal</span><span class="lg-sell">SELL signal</span>
-      <span class="lg-new">price line</span>
-      <span id="liveCounts" class="muted"></span>
+    <div class="grid2">
+      <div class="panel">
+        <h2>Chart</h2>
+        <canvas id="chart"></canvas>
+        <div class="legend">
+          <span class="lg-buy">BUY</span><span class="lg-sell">SELL</span>
+          <span class="lg-new">New Moon</span><span class="lg-full">Full Moon</span>
+          <span class="lg-retro">Mercury retrograde</span><span class="lg-eq">Equity</span>
+        </div>
+      </div>
+      <div class="panel">
+        <h2>Astro calendar</h2>
+        <div class="cal" id="calendar"></div>
+      </div>
     </div>
-  </div>
 
-  <div class="panel">
-    <h2>Live strategy signals <span class="muted" style="font-weight:400;text-transform:none;letter-spacing:0">· current action of each strategy</span></h2>
-    <table>
-      <thead><tr>
-        <th>Strategy</th><th>Action</th><th>Conf.</th><th>Reason</th>
-      </tr></thead>
-      <tbody id="liveSignals"></tbody>
-    </table>
-  </div>
+    <div class="panel">
+      <h2>Strategy performance <span class="muted">(click a row to see its signals)</span></h2>
+      <div class="table-wrap">
+        <table>
+          <thead><tr>
+            <th>Strategy</th><th>Description</th><th>Return %</th><th>CAGR %</th>
+            <th>Max DD %</th><th>Sharpe</th><th>Trades</th><th>Win %</th>
+          </tr></thead>
+          <tbody id="stratRows"></tbody>
+        </table>
+      </div>
+    </div>
 
-  <div class="panel">
-    <h2>Today's Panchang <span class="muted" style="font-weight:400;text-transform:none;letter-spacing:0">· live from Nitya Panchangam (free)</span></h2>
-    <div id="panchang" class="muted">Loading panchang…</div>
-  </div>
+    <div class="panel">
+      <h2 id="sigTitle">Signals</h2>
+      <div id="sigList" class="muted">Run a backtest, then click a strategy row.</div>
+    </div>
+  </div><!-- /view-backtest -->
+
+  <!-- ===================== LIVE FEED VIEW ===================== -->
+  <div id="view-live" style="display:none">
+    <div class="panel" id="dirPanel">
+      <h2>Live Direction <span class="muted">· consensus of all strategies on the latest bar</span></h2>
+      <div class="controls" style="justify-content:space-between;flex-wrap:wrap;gap:12px">
+        <div class="controls" style="flex-wrap:wrap;gap:8px">
+          <div class="crypto-search">
+            <input type="text" id="coinSearch" placeholder="Search crypto..." autocomplete="off"
+                   style="width:200px;padding:6px 10px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg);font-size:13px">
+            <div id="coinDropdown" style="position:absolute;top:100%;left:0;width:220px;max-height:280px;overflow-y:auto;
+                 background:var(--panel);border:1px solid var(--line);border-radius:6px;z-index:100;display:none;
+                 box-shadow:0 4px 12px rgba(0,0,0,.3)"></div>
+          </div>
+          <label class="ctl">TF
+            <select id="dirTf">
+              <option value="5m">5-minute</option>
+              <option value="15m">15-minute</option>
+              <option value="30m">30-minute</option>
+              <option value="1h">Hourly</option>
+              <option value="4h">4-hour</option>
+              <option value="1d" selected>Daily</option>
+            </select>
+          </label>
+          <button id="dirRefresh">Refresh direction</button>
+        </div>
+      </div>
+      <div id="dirBody" style="margin-top:16px" class="muted">Loading live direction…</div>
+    </div>
+
+    <div class="panel">
+      <h2>Live session <span class="muted">· what every strategy says right now (latest bar)</span></h2>
+      <canvas id="liveChart"></canvas>
+      <div class="legend">
+        <span class="lg-buy">BUY signal</span><span class="lg-sell">SELL signal</span>
+        <span class="lg-new">price line</span>
+        <span id="liveCounts" class="muted"></span>
+      </div>
+    </div>
+
+    <div class="grid2-wide">
+      <div class="panel">
+        <h2>Live strategy signals <span class="muted">· current action of each strategy</span></h2>
+        <div class="table-wrap">
+          <table>
+            <thead><tr>
+              <th>Strategy</th><th>Action</th><th>Conf.</th><th>Reason</th>
+            </tr></thead>
+            <tbody id="liveSignals"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="panel">
+        <h2>Today's Panchang <span class="muted">· live from Nitya Panchangam</span></h2>
+        <div id="panchang" class="muted">Click the Live Feed tab to load panchang.</div>
+      </div>
+    </div>
   </div><!-- /view-live -->
 </main>
+</div><!-- /container -->
 
 <script>
+
 let DATA = null;          // last backtest result
 let selected = "combined";
 
@@ -533,6 +651,19 @@ function switchTab(which) {
 
 let _liveLoaded = false;
 
+function setupCanvas(cv) {
+  const dpr = window.devicePixelRatio || 1;
+  const rect = cv.getBoundingClientRect();
+  cv.width = rect.width * dpr;
+  cv.height = rect.height * dpr;
+  cv.getContext("2d").scale(dpr, dpr);
+}
+
+window.addEventListener("resize", () => {
+  if (DATA) { setupCanvas($("chart")); draw(); }
+  setupCanvas($("liveChart"));
+});
+
 async function init() {
   const r = await fetch("/api/datasets");
   const d = await r.json();
@@ -550,6 +681,7 @@ async function init() {
   $("mode").addEventListener("change", toggleMode);
   $("tabBacktest").addEventListener("click", () => switchTab("backtest"));
   $("tabLive").addEventListener("click", () => switchTab("live"));
+  setupCanvas($("chart"));
   toggleMode();
   await run();
   const c = await fetch("/api/calendar?days=60");
@@ -565,6 +697,7 @@ async function init() {
   _liveCoinSelected = _liveCoins[0] ? _liveCoins[0].id : "btc_live";
   populateCoinSearch(_liveCoins);
   setupCoinSearch();
+  setupCanvas($("liveChart"));
   await loadDirection();
 }
 
@@ -675,6 +808,7 @@ async function run() {
     DATA = d;
     selected = "combined";
     renderTables();
+    setupCanvas($("chart"));
     draw();
     $("status").textContent = `done · ${d.range.start} → ${d.range.end}`;
   } catch (e) {
@@ -724,7 +858,8 @@ function renderSigs() {
 
 function draw() {
   const cv = $("chart"), ctx = cv.getContext("2d");
-  const W = cv.width, H = cv.height, PAD = {l: 60, r: 16, t: 14, b: 26};
+  const rect = cv.getBoundingClientRect();
+  const W = rect.width, H = rect.height, PAD = {l: 60, r: 16, t: 14, b: 26};
   ctx.clearRect(0, 0, W, H);
   if (!DATA) return;
   const rep = DATA.report;
@@ -846,6 +981,7 @@ async function loadDirection() {
     const d = await r.json();
     if (d.error) throw new Error(d.error);
     renderDirection(d);
+    setupCanvas($("liveChart"));
     drawLiveChart(d);
   } catch (e) {
     body.className = "err";
