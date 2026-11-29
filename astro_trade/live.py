@@ -53,6 +53,25 @@ from datetime import datetime, timedelta, timezone
 
 from .data import TIMEFRAMES, synthetic_series_tf
 
+
+
+def _kline_to_bar(date: datetime, o: float, h: float, l: float,
+                  c: float, v: float) -> dict:
+    """Convert raw OHLCV to a bar dict with VWAP computed from typical price."""
+    if v <= 0:
+        v = 1.0
+    typical = (h + l + c) / 3.0
+    return {
+        "date": date,
+        "open": round(o, 2),
+        "high": round(h, 2),
+        "low": round(l, 2),
+        "close": round(c, 2),
+        "volume": round(v, 2),
+        "vwap": round(typical, 2),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Endpoints (free, public, no API key)
 # ---------------------------------------------------------------------------
@@ -287,14 +306,14 @@ def fetch_binance_klines(symbol: str = "BTCUSDT", tf: str = "1d",
     points: list[dict] = []
     for k in raw:
         # [openTime, open, high, low, close, volume, closeTime, ...]
-        open_ms, close = k[0], k[4]
+        open_ms, o, h, l, c, v = k[0], k[1], k[2], k[3], k[4], k[5]
         try:
             date = datetime.fromtimestamp(open_ms / 1000, tz=timezone.utc)
-            price = float(close)
+            o, h, l, c, v = float(o), float(h), float(l), float(c), float(v)
         except (ValueError, IndexError, TypeError):
             continue
-        if price > 0:
-            points.append({"date": date, "close": price})
+        if c > 0:
+            points.append(_kline_to_bar(date, o, h, l, c, v))
     points.sort(key=lambda p: p["date"])
     return points or None
 
@@ -342,7 +361,8 @@ def fetch_coingecko_klines(coin_id: str = "bitcoin", tf: str = "1d",
         except (ValueError, IndexError, TypeError):
             continue
         if price > 0:
-            points.append({"date": date, "close": price})
+            # CoinGecko returns price only — use close as VWAP fallback.
+            points.append(_kline_to_bar(date, price, price, price, price, 1.0))
     points.sort(key=lambda p: p["date"])
     return points or None
 
@@ -376,14 +396,15 @@ def fetch_okx_klines(okx_symbol: str = "BTC-USDT", tf: str = "1d",
 
     points: list[dict] = []
     for k in data:
-        ts, close = k[0], k[4]
+        # OKX: [ts, o, h, l, c, vol, ...]
+        ts, o, h, l, c, v = k[0], k[1], k[2], k[3], k[4], k[5]
         try:
             date = datetime.fromtimestamp(int(ts) / 1000, tz=timezone.utc)
-            price = float(close)
+            o, h, l, c, v = float(o), float(h), float(l), float(c), float(v)
         except (ValueError, IndexError, TypeError):
             continue
-        if price > 0:
-            points.append({"date": date, "close": price})
+        if c > 0:
+            points.append(_kline_to_bar(date, o, h, l, c, v))
     points.sort(key=lambda p: p["date"])
     return points or None
 
@@ -423,14 +444,16 @@ def fetch_kraken_klines(pair: str = "XBTUSD", tf: str = "1d",
 
     points: list[dict] = []
     for k in data:
+        # Kraken: [ts, o, h, l, c, vwap, volume, count]
         try:
             ts = float(k[0])
-            close = float(k[4])
+            o, h, l, c = float(k[1]), float(k[2]), float(k[3]), float(k[4])
+            vol = float(k[6]) if len(k) > 6 else 1.0
             date = datetime.fromtimestamp(ts, tz=timezone.utc)
         except (ValueError, IndexError, TypeError):
             continue
-        if close > 0:
-            points.append({"date": date, "close": close})
+        if c > 0:
+            points.append(_kline_to_bar(date, o, h, l, c, vol))
     points.sort(key=lambda p: p["date"])
     # Drop the last (incomplete) bar if it's very recent.
     if points and (datetime.now(timezone.utc) - points[-1]["date"]).total_seconds() < interval:
@@ -462,14 +485,15 @@ def fetch_coinbase_klines(product: str = "BTC-USD", tf: str = "1d",
 
     points: list[dict] = []
     for k in raw:
+        # Coinbase: [time, low, high, open, close, volume]
         try:
             ts = float(k[0])
-            close = float(k[4])
+            low, high, open_p, close, vol = float(k[1]), float(k[2]), float(k[3]), float(k[4]), float(k[5])
             date = datetime.fromtimestamp(ts, tz=timezone.utc)
         except (ValueError, IndexError, TypeError):
             continue
         if close > 0:
-            points.append({"date": date, "close": close})
+            points.append(_kline_to_bar(date, open_p, high, low, close, vol))
     points.sort(key=lambda p: p["date"])
     return points or None
 
@@ -513,7 +537,7 @@ def fetch_coinlore_klines(coin_id: str = "1", tf: str = "1d",
         except (ValueError, TypeError, AttributeError):
             continue
         if price > 0:
-            points.append({"date": date, "close": price})
+            points.append(_kline_to_bar(date, price, price, price, price, 1.0))
     points.sort(key=lambda p: p["date"])
     return points or None
 
@@ -549,7 +573,8 @@ def fetch_coinpaprika_klines(coin_id: str = "btc-bitcoin", tf: str = "1d",
         except (ValueError, TypeError, AttributeError):
             continue
         if price > 0:
-            points.append({"date": date, "close": price})
+            vol = float(entry.get("volume", 1.0) or 1.0)
+            points.append(_kline_to_bar(date, price, price, price, price, vol))
     points.sort(key=lambda p: p["date"])
     return points or None
 
@@ -587,14 +612,15 @@ def fetch_bybit_klines(symbol: str = "BTCUSDT", tf: str = "1d",
 
     points: list[dict] = []
     for k in data:
-        start_ms, close = k[0], k[4]
+        # Bybit: [start, o, h, l, c, vol, turnover]
+        start_ms, o, h, l, c, v = k[0], k[1], k[2], k[3], k[4], k[5]
         try:
             date = datetime.fromtimestamp(int(start_ms) / 1000, tz=timezone.utc)
-            price = float(close)
+            o, h, l, c, v = float(o), float(h), float(l), float(c), float(v)
         except (ValueError, IndexError, TypeError):
             continue
-        if price > 0:
-            points.append({"date": date, "close": price})
+        if c > 0:
+            points.append(_kline_to_bar(date, o, h, l, c, v))
     points.sort(key=lambda p: p["date"])
     return points or None
 
@@ -630,16 +656,16 @@ def fetch_historical_binance(symbol: str, tf: str, start: datetime,
             break
         last_ms = 0
         for k in raw:
-            open_ms, close = k[0], k[4]
+            open_ms, o, h, l, c, v = k[0], k[1], k[2], k[3], k[4], k[5]
             if open_ms > end_ms:
                 break
             try:
                 date = datetime.fromtimestamp(open_ms / 1000, tz=timezone.utc)
-                price = float(close)
+                o, h, l, c, v = float(o), float(h), float(l), float(c), float(v)
             except (ValueError, IndexError, TypeError):
                 continue
-            if price > 0:
-                all_points.append({"date": date, "close": price})
+            if c > 0:
+                all_points.append(_kline_to_bar(date, o, h, l, c, v))
             last_ms = max(last_ms, open_ms)
         if len(raw) < limit:
             break
@@ -684,11 +710,11 @@ def fetch_historical_bybit(symbol: str, tf: str, start: datetime,
                 continue
             try:
                 date = datetime.fromtimestamp(k_start_ms / 1000, tz=timezone.utc)
-                price = float(k[4])
+                o, h, l, c, v = float(k[1]), float(k[2]), float(k[3]), float(k[4]), float(k[5])
             except (ValueError, IndexError, TypeError):
                 continue
-            if price > 0:
-                all_points.append({"date": date, "close": price})
+            if c > 0:
+                all_points.append(_kline_to_bar(date, o, h, l, c, v))
             last_ms = max(last_ms, k_start_ms)
         if len(data) < limit:
             break

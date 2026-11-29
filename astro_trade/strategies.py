@@ -110,7 +110,17 @@ class Strategy:
                 return Signal(Action.BUY, confidence, reason + " (initial entry)")
         return None
 
-    def on_day(self, day: AstroDay, price: float, history: list[float] | None = None) -> Signal:  # pragma: no cover
+    def on_day(self, day: AstroDay, price: float, history: list[float] | None = None,
+               vwap: float | None = None, vwap_history: list[float] | None = None) -> Signal:  # pragma: no cover
+        """Evaluate the strategy for this bar/day.
+
+        ``price`` is the execution price (bar close). ``vwap`` is the
+        volume-weighted average price for the same bar/day — strategies
+        that compute Gann levels or other price-derived indicators should
+        prefer ``vwap`` over ``price`` for greater accuracy.
+        ``history`` is the list of execution prices seen so far;
+        ``vwap_history`` is the corresponding list of VWAP values.
+        """
         raise NotImplementedError
 
 
@@ -1693,36 +1703,44 @@ class GannSquareOfNineStrategy(Strategy):
 
     KEY_ANGLES = (90.0, 180.0, 360.0)
 
-    def on_day(self, day: AstroDay, price: float, history: list[float] | None = None) -> Signal:
+    def on_day(self, day: AstroDay, price: float, history: list[float] | None = None,
+               vwap: float | None = None, vwap_history: list[float] | None = None) -> Signal:
         history = history or []
         position = self.state.get("long", False)
-        sq9_angle = gann_angle_of(price)
+        # Use VWAP for all Gann price-level math — it is the canonical
+        # price input for Gann calculations (accounts for volume).
+        gann_price = vwap if vwap is not None else price
+        sq9_angle = gann_angle_of(gann_price)
 
         # Compute the nearest upward Gann level (90°).
-        up_level = gann_level(price, 90.0, direction="up")
-        down_level = gann_level(price, 90.0, direction="down")
+        up_level = gann_level(gann_price, 90.0, direction="up")
+        down_level = gann_level(gann_price, 90.0, direction="down")
         self.state["sq9_angle"] = round(sq9_angle, 1)
         self.state["up_level"] = round(up_level, 2)
         self.state["down_level"] = round(down_level, 2)
+        self.state["gann_price"] = round(gann_price, 2)
 
-        init = self._ensure_entry(price >= up_level,
-                                  f"Price at Square-of-Nine 90° level ({up_level:.2f})")
+        init = self._ensure_entry(gann_price >= up_level,
+                                  f"VWAP at Square-of-Nine 90° level ({up_level:.2f})")
         if init is not None:
             return init
 
-        if not position and price >= up_level:
+        if not position and gann_price >= up_level:
             self.state["long"] = True
             return Signal(Action.BUY, 0.65,
-                          f"Square-of-Nine BUY: price {price:.0f} >= 90° level {up_level:.2f}",
-                          {"sq9_angle": round(sq9_angle, 1), "level": round(up_level, 2)})
-        if position and price <= down_level:
+                          f"Square-of-Nine BUY: VWAP {gann_price:.0f} >= 90° level {up_level:.2f}",
+                          {"sq9_angle": round(sq9_angle, 1), "level": round(up_level, 2),
+                           "vwap": round(gann_price, 2)})
+        if position and gann_price <= down_level:
             self.state["long"] = False
             return Signal(Action.SELL, 0.65,
-                          f"Square-of-Nine SELL: price {price:.0f} <= 90° support {down_level:.2f}",
-                          {"sq9_angle": round(sq9_angle, 1), "level": round(down_level, 2)})
+                          f"Square-of-Nine SELL: VWAP {gann_price:.0f} <= 90° support {down_level:.2f}",
+                          {"sq9_angle": round(sq9_angle, 1), "level": round(down_level, 2),
+                           "vwap": round(gann_price, 2)})
         return Signal(Action.HOLD, 0.0,
-                      f"Square-of-Nine: angle {sq9_angle:.0f}°, price vs 90° levels",
-                      {"sq9_angle": round(sq9_angle, 1), "up": round(up_level, 2), "down": round(down_level, 2)})
+                      f"Square-of-Nine: angle {sq9_angle:.0f}°, VWAP vs 90° levels",
+                      {"sq9_angle": round(sq9_angle, 1), "up": round(up_level, 2),
+                       "down": round(down_level, 2), "vwap": round(gann_price, 2)})
 
 
 class GannAngleFanStrategy(Strategy):
@@ -1747,17 +1765,24 @@ class GannAngleFanStrategy(Strategy):
 
     LOOKBACK = 60
 
-    def on_day(self, day: AstroDay, price: float, history: list[float] | None = None) -> Signal:
+    def on_day(self, day: AstroDay, price: float, history: list[float] | None = None,
+               vwap: float | None = None, vwap_history: list[float] | None = None) -> Signal:
         history = history or []
+        vwap_history = vwap_history or []
         position = self.state.get("long", False)
+        # Use VWAP for all Gann price-level math — it is the canonical
+        # price input for Gann calculations (accounts for volume).
+        gann_price = vwap if vwap is not None else price
 
-        # Find the swing high pivot in the lookback window.
-        piv_idx, piv_price = find_gann_pivot(history, lookback=self.LOOKBACK, position="high")
+        # Find the swing high pivot in the VWAP history (more accurate
+        # pivot than using close prices).
+        piv_idx, piv_price = find_gann_pivot(vwap_history if vwap_history else history,
+                                            lookback=self.LOOKBACK, position="high")
         if piv_idx == 0 or piv_price == 0:
             return Signal(Action.HOLD, 0.0, "Gann Fan: building lookback window")
 
         # Determine the pivot bar index relative to current.
-        curr_idx = len(history) - 1
+        curr_idx = len(vwap_history) - 1 if vwap_history else len(history) - 1
         pivot_idx_from_end = curr_idx - piv_idx
 
         if "fan" not in self.state or self.state.get("pivot_idx") != pivot_idx_from_end:
@@ -1773,26 +1798,29 @@ class GannAngleFanStrategy(Strategy):
         one_x_one = fan[0]
         fan_price = one_x_one.price_at(pivot_idx_from_end)
         self.state["fan_price_1x1"] = round(fan_price, 2)
-        self.state["above_1x1"] = price > fan_price
+        self.state["above_1x1"] = gann_price > fan_price
 
-        init = self._ensure_entry(price > fan_price,
-                                  f"Price above 1×1 angle ({fan_price:.2f}) from pivot {piv_price:.0f}")
+        init = self._ensure_entry(gann_price > fan_price,
+                                  f"VWAP above 1×1 angle ({fan_price:.2f}) from pivot {piv_price:.0f}")
         if init is not None:
             return init
 
-        if not position and price > fan_price:
+        if not position and gann_price > fan_price:
             self.state["long"] = True
             return Signal(Action.BUY, 0.65,
-                          f"Gann Fan BUY: price {price:.0f} above 1×1 angle {fan_price:.2f}",
-                          {"pivot": round(piv_price, 2), "1x1": round(fan_price, 2)})
-        if position and price < fan_price:
+                          f"Gann Fan BUY: VWAP {gann_price:.0f} above 1×1 angle {fan_price:.2f}",
+                          {"pivot": round(piv_price, 2), "1x1": round(fan_price, 2),
+                           "vwap": round(gann_price, 2)})
+        if position and gann_price < fan_price:
             self.state["long"] = False
             return Signal(Action.SELL, 0.65,
-                          f"Gann Fan SELL: price {price:.0f} below 1×1 angle {fan_price:.2f}",
-                          {"pivot": round(piv_price, 2), "1x1": round(fan_price, 2)})
+                          f"Gann Fan SELL: VWAP {gann_price:.0f} below 1×1 angle {fan_price:.2f}",
+                          {"pivot": round(piv_price, 2), "1x1": round(fan_price, 2),
+                           "vwap": round(gann_price, 2)})
         return Signal(Action.HOLD, 0.0,
-                      f"Gann Fan: price {price:.0f} vs 1×1 angle {fan_price:.2f}",
-                      {"pivot": round(piv_price, 2), "1x1": round(fan_price, 2)})
+                      f"Gann Fan: VWAP {gann_price:.0f} vs 1×1 angle {fan_price:.2f}",
+                      {"pivot": round(piv_price, 2), "1x1": round(fan_price, 2),
+                       "vwap": round(gann_price, 2)})
 
 
 class GannTimeCycleStrategy(Strategy):
@@ -1818,12 +1846,19 @@ class GannTimeCycleStrategy(Strategy):
     LOOKBACK = 120
     MIN_CYCLE = 30
 
-    def on_day(self, day: AstroDay, price: float, history: list[float] | None = None) -> Signal:
+    def on_day(self, day: AstroDay, price: float, history: list[float] | None = None,
+               vwap: float | None = None, vwap_history: list[float] | None = None) -> Signal:
         history = history or []
+        vwap_history = vwap_history or []
         position = self.state.get("long", False)
+        # Use VWAP for all Gann price-level math — it is the canonical
+        # price input for Gann calculations (accounts for volume).
+        gann_price = vwap if vwap is not None else price
 
-        # Collect turning points from the lookback window.
-        window = history[-self.LOOKBACK:] if len(history) >= self.LOOKBACK else history
+        # Collect turning points from the VWAP history (more accurate
+        # swings than using close prices).
+        pivot_src = vwap_history if vwap_history else history
+        window = pivot_src[-self.LOOKBACK:] if len(pivot_src) >= self.LOOKBACK else pivot_src
         if len(window) < self.MIN_CYCLE:
             return Signal(Action.HOLD, 0.0, "Gann Time Cycle: building window")
 
@@ -1841,9 +1876,9 @@ class GannTimeCycleStrategy(Strategy):
         # Build date-based pivots for cycle calculation.
         pivot_dates = []
         for idx, _, _ in pivots:
-            bar_offset = len(history) - len(window) + idx
-            if 0 <= bar_offset < len(history):
-                pivot_dates.append(day.date - timedelta(days=len(history) - 1 - bar_offset))
+            bar_offset = len(pivot_src) - len(window) + idx
+            if 0 <= bar_offset < len(pivot_src):
+                pivot_dates.append(day.date - timedelta(days=len(pivot_src) - 1 - bar_offset))
         pivot_dates.sort()
 
         # Compute repeating cycles.
@@ -1865,29 +1900,32 @@ class GannTimeCycleStrategy(Strategy):
             if near_cycle:
                 break
 
-        # Square-of-Nine support level for confluence.
-        sq9_support = gann_level(price, 180.0, direction="down")
+        # Square-of-Nine support level for confluence (based on VWAP).
+        sq9_support = gann_level(gann_price, 180.0, direction="down")
         self.state["sq9_support"] = round(sq9_support, 2)
         self.state["near_cycle"] = near_cycle
 
-        init = self._ensure_entry(near_cycle and price >= sq9_support,
+        init = self._ensure_entry(near_cycle and gann_price >= sq9_support,
                                   f"Time cycle {cycle_label} + Square-of-Nine support")
         if init is not None:
             return init
 
-        if not position and near_cycle and price >= sq9_support:
+        if not position and near_cycle and gann_price >= sq9_support:
             self.state["long"] = True
             return Signal(Action.BUY, 0.7,
-                          f"Gann Time Cycle BUY: {cycle_label}, price {price:.0f} >= SO9 support {sq9_support:.2f}",
-                          {"cycle": cycle_label, "support": round(sq9_support, 2)})
-        if position and price < sq9_support * 0.97:
+                          f"Gann Time Cycle BUY: {cycle_label}, VWAP {gann_price:.0f} >= SO9 support {sq9_support:.2f}",
+                          {"cycle": cycle_label, "support": round(sq9_support, 2),
+                           "vwap": round(gann_price, 2)})
+        if position and gann_price < sq9_support * 0.97:
             self.state["long"] = False
             return Signal(Action.SELL, 0.6,
-                          f"Gann Time Cycle SELL: price {price:.0f} below SO9 support {sq9_support:.2f}",
-                          {"support": round(sq9_support, 2)})
+                          f"Gann Time Cycle SELL: VWAP {gann_price:.0f} below SO9 support {sq9_support:.2f}",
+                          {"support": round(sq9_support, 2),
+                           "vwap": round(gann_price, 2)})
         return Signal(Action.HOLD, 0.0,
-                      f"Gann Time Cycle: {'near ' if near_cycle else ''}cycle, price vs SO9 support",
-                      {"cycle": cycle_label or "none", "support": round(sq9_support, 2)})
+                      f"Gann Time Cycle: {'near ' if near_cycle else ''}cycle, VWAP vs SO9 support",
+                      {"cycle": cycle_label or "none", "support": round(sq9_support, 2),
+                       "vwap": round(gann_price, 2)})
 
 
 class GannHexagonStrategy(Strategy):
@@ -1904,43 +1942,48 @@ class GannHexagonStrategy(Strategy):
     label = "Gann Hexagon"
     description = "Hexagon grid levels: BUY at support bounce, SELL on break below."
 
-    def on_day(self, day: AstroDay, price: float, history: list[float] | None = None) -> Signal:
+    def on_day(self, day: AstroDay, price: float, history: list[float] | None = None,
+               vwap: float | None = None, vwap_history: list[float] | None = None) -> Signal:
         history = history or []
         position = self.state.get("long", False)
+        # Use VWAP for all Gann price-level math — it is the canonical
+        # price input for Gann calculations (accounts for volume).
+        gann_price = vwap if vwap is not None else price
 
-        hex_levels = gann_hexagon_levels(price, rings=2)
+        hex_levels = gann_hexagon_levels(gann_price, rings=2)
         self.state["hex_levels"] = [round(h, 2) for h in hex_levels[:12]]
 
         # Find the nearest hexagon level above and below.
-        above = [h for h in hex_levels if h > price * 0.95]
-        below = [h for h in hex_levels if h < price * 1.05]
+        above = [h for h in hex_levels if h > gann_price * 0.95]
+        below = [h for h in hex_levels if h < gann_price * 1.05]
         nearest_below = max(below, default=0.0)
         nearest_above = min(above, default=float("inf"))
 
-        init = self._ensure_entry(price >= nearest_below and price <= nearest_above * 1.02,
-                                  f"Price between hexagon levels {nearest_below:.0f}–{nearest_above:.0f}")
+        init = self._ensure_entry(gann_price >= nearest_below and gann_price <= nearest_above * 1.02,
+                                  f"VWAP between hexagon levels {nearest_below:.0f}–{nearest_above:.0f}")
         if init is not None:
             return init
 
-        if not position and nearest_below > 0 and price >= nearest_below and price <= nearest_below * 1.01:
+        if not position and nearest_below > 0 and gann_price >= nearest_below and gann_price <= nearest_below * 1.01:
             self.state["long"] = True
             return Signal(Action.BUY, 0.6,
-                          f"Gann Hexagon BUY: price {price:.0f} at support level {nearest_below:.0f}",
-                          {"support": round(nearest_below, 2)})
-        if position and nearest_above < float("inf") and price >= nearest_above:
+                          f"Gann Hexagon BUY: VWAP {gann_price:.0f} at support level {nearest_below:.0f}",
+                          {"support": round(nearest_below, 2), "vwap": round(gann_price, 2)})
+        if position and nearest_above < float("inf") and gann_price >= nearest_above:
             self.state["long"] = False
             return Signal(Action.SELL, 0.6,
-                          f"Gann Hexagon SELL: price {price:.0f} at resistance {nearest_above:.0f}",
-                          {"resistance": round(nearest_above, 2)})
-        if position and nearest_below > 0 and price < nearest_below * 0.98:
+                          f"Gann Hexagon SELL: VWAP {gann_price:.0f} at resistance {nearest_above:.0f}",
+                          {"resistance": round(nearest_above, 2), "vwap": round(gann_price, 2)})
+        if position and nearest_below > 0 and gann_price < nearest_below * 0.98:
             self.state["long"] = False
             return Signal(Action.SELL, 0.55,
-                          f"Gann Hexagon SELL: price {price:.0f} broke below support {nearest_below:.0f}",
-                          {"support": round(nearest_below, 2)})
+                          f"Gann Hexagon SELL: VWAP {gann_price:.0f} broke below support {nearest_below:.0f}",
+                          {"support": round(nearest_below, 2), "vwap": round(gann_price, 2)})
         return Signal(Action.HOLD, 0.0,
-                      f"Gann Hexagon: price {price:.0f} between levels",
+                      f"Gann Hexagon: VWAP {gann_price:.0f} between levels",
                       {"below": round(nearest_below, 2) if nearest_below else None,
-                       "above": round(nearest_above, 2) if nearest_above < float("inf") else None})
+                       "above": round(nearest_above, 2) if nearest_above < float("inf") else None,
+                       "vwap": round(gann_price, 2)})
 
 
 def default_strategies() -> list[Strategy]:

@@ -8,11 +8,13 @@ bars; Sharpe is annualized by the bar frequency. Long/flat only.
 """
 from __future__ import annotations
 
+import inspect
 import math
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from .ephemeris import compute_day, compute_moon_day
+from .indicators import vwap as compute_vwap
 from .strategies import Action, Signal, Strategy, default_strategies
 from .stoploss import StopLossManager, StopLossConfig, default_config, intraday_config
 
@@ -152,24 +154,55 @@ def _group_by_day(prices: list[dict]) -> list[tuple]:
     return groups
 
 
+def _accepts_vwap(strategy: Strategy) -> bool:
+    """Check whether a strategy's on_day() accepts the vwap parameter."""
+    try:
+        sig = inspect.signature(strategy.on_day)
+        return "vwap" in sig.parameters
+    except (ValueError, TypeError):
+        return False
+
+
 def _executions(strategy: Strategy, prices: list[dict], astro_by_day: dict,
                 groups: list[tuple], moon_cache: dict):
-    """Yield (snapshot, exec_price, bars) for a strategy.
+    """Yield (snapshot, exec_price, bars, exec_vwap) for a strategy.
 
     Day-driven strategies get one execution per calendar day (snapshot from
     the full ephemeris, executed at the day's first bar close). Intraday
     strategies get one execution per bar (Moon-only snapshot, executed at
     that bar's close) so they can act on lunar transitions within a day.
+
+    ``exec_vwap`` is the volume-weighted average price for the execution
+    bar (or day-group), available to strategies that need it (e.g. Gann
+    methods, which use VWAP as the canonical price input).
     """
     if strategy.intraday:
         for point in prices:
             dt = point["date"]
             if dt not in moon_cache:
                 moon_cache[dt] = compute_moon_day(dt)
-            yield moon_cache[dt], point["close"], [point]
+            bar_vwap = point.get("vwap", point["close"])
+            yield moon_cache[dt], point["close"], [point], bar_vwap
     else:
         for day_date, bars in groups:
-            yield astro_by_day[day_date], bars[0]["close"], bars
+            # VWAP for the day: volume-weighted typical price across all
+            # bars in the day group.
+            num = 0.0
+            den = 0.0
+            for bar in bars:
+                h = bar.get("high", bar.get("close", 0.0))
+                l = bar.get("low", bar.get("close", 0.0))
+                c = bar.get("close", 0.0)
+                v = bar.get("volume", 0.0)
+                typical = (h + l + c) / 3.0
+                if v > 0:
+                    num += typical * v
+                    den += v
+                else:
+                    num += typical
+                    den += 1.0
+            day_vwap = (num / den) if den > 0 else bars[0]["close"]
+            yield astro_by_day[day_date], bars[0]["close"], bars, day_vwap
 
 
 def _run_one(name: str, label: str, description: str, strategy: Strategy,
@@ -196,10 +229,12 @@ def _run_one(name: str, label: str, description: str, strategy: Strategy,
 
     fee = 1.0 + fee_bps / 10000.0
     history: list[float] = []
+    vwap_history: list[float] = []
     last_snapshot = None
-    for a, price, bars in _executions(strategy, prices, astro_by_day, groups, moon_cache):
+    for a, price, bars, bar_vwap in _executions(strategy, prices, astro_by_day, groups, moon_cache):
         last_snapshot = a
         history.append(price)
+        vwap_history.append(bar_vwap)
 
         # --- Stop-loss check at the execution price (before strategy) ---
         if position and sl_manager.active:
@@ -222,7 +257,10 @@ def _run_one(name: str, label: str, description: str, strategy: Strategy,
                 signals_out.append({"date": a.date.date().isoformat(), "action": "SELL",
                                     "confidence": 0.0, "reason": sl_reason})
 
-        sig = strategy.on_day(a, price, history)
+        if _accepts_vwap(strategy):
+            sig = strategy.on_day(a, price, history, vwap=bar_vwap, vwap_history=vwap_history)
+        else:
+            sig = strategy.on_day(a, price, history)
 
         if sig.action == Action.BUY and not position:
             entry_cash = cash
@@ -371,7 +409,11 @@ def _combined_result(strategies: list[Strategy], results: list[StrategyResult],
         notes: list[str] = []
         for strat in clones:
             snap = moon_a if strat.intraday else a
-            sig = strat.on_day(snap, first_price, history)
+            bar_vwap_cv = bars[0].get("vwap", first_price)
+            if _accepts_vwap(strat):
+                sig = strat.on_day(snap, first_price, history, vwap=bar_vwap_cv)
+            else:
+                sig = strat.on_day(snap, first_price, history)
             if sig.action == Action.BUY:
                 score += sig.confidence
                 notes.append(f"{strat.label}: buy")
