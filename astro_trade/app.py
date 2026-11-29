@@ -303,12 +303,23 @@ def _get_live_session(dataset: str, tf: str, fee_bps: float) -> dict:
         "sl_manager": None,
         "strategies": strategies,
         "history_closes": [p["close"] for p in prices],
+        "history_vwaps": [p.get("vwap", p["close"]) for p in prices],
         "last_tick": None,
         "source": source,
         "is_live": is_live,
         "fee": fee_bps,
         "tf": tf,
         "dataset": dataset,
+        "trade_history": [],        # structured trade records
+        "peak_equity": initial_equity if "initial_equity" in dir() else 10000.0,
+        "buy_threshold": 1.5,      # configurable buy score threshold
+        "cooldown_bars": 2,        # bars to wait before re-entry after exit
+        "cooldown_countdown": 0,
+        "max_drawdown_pct": 25.0,  # circuit breaker: max DD before stopping
+        "halted": False,            # circuit breaker halted
+        "follow_strategy": None,   # name of a specific strategy to follow
+        "tp_price": None,          # take-profit price for current position
+        "entry_cash": 10000.0,
     }
     _live_sessions[key] = sess
     return sess
@@ -379,11 +390,21 @@ def api_live_session(dataset: str = "btc", tf: str = "1h",
     except Exception:
         full_day = compute_moon_day(last_dt)
 
+    # Compute VWAP for the latest tick. For live ticks we use the close
+    # as a proxy; for historical bars we use the stored vwap.
+    tick_vwap = tick_price
+    if sess["history_vwaps"]:
+        # Use the last few bars to estimate VWAP for the current tick.
+        tail = sess["history_vwaps"][-5:] if len(sess["history_vwaps"]) >= 5 else sess["history_vwaps"]
+        tick_vwap = sum(tail) / len(tail)
+
     # Evaluate each strategy on the latest bar.
+    from .engine import _accepts_vwap
     from .strategies import Action
     per_strategy_signals = []
     buy_score = 0.0
     sell_score = 0.0
+
     for strat in sess["strategies"]:
         # Use full snapshot for day-driven strategies and for intraday
         # strategies that need the full ephemeris (full_ephemeris=True).
@@ -392,7 +413,18 @@ def api_live_session(dataset: str = "btc", tf: str = "1h",
             snap = compute_moon_day(last_dt)
         else:
             snap = full_day
-        sig = strat.on_day(snap, tick_price, sess["history_closes"])
+
+        # Reset strategy state each poll to avoid stale signals building up.
+        strat.reset()
+        strat.state["total_bars"] = len(sess["price_history"])
+
+        # Pass VWAP to strategies that accept it.
+        if _accepts_vwap(strat):
+            sig = strat.on_day(snap, tick_price, sess["history_closes"],
+                                vwap=tick_vwap, vwap_history=sess["history_vwaps"])
+        else:
+            sig = strat.on_day(snap, tick_price, sess["history_closes"])
+
         action = "BUY" if sig.action == Action.BUY else (
             "SELL" if sig.action == Action.SELL else "HOLD")
         per_strategy_signals.append({
@@ -401,13 +433,15 @@ def api_live_session(dataset: str = "btc", tf: str = "1h",
             "action": action,
             "confidence": round(sig.confidence, 3),
             "reason": sig.reason,
+            "tp_price": round(sig.tp_price, 2) if sig.tp_price is not None else None,
+            "sl_price": round(sig.sl_price, 2) if sig.sl_price is not None else None,
         })
         if action == "BUY":
             buy_score += sig.confidence
         elif action == "SELL":
             sell_score -= sig.confidence
 
-    # --- Manage position + stop-loss ---
+    # --- Manage position + TP + SL ---
     fee_factor = 1.0 + fee_bps / 10000.0
     position = sess["position"]
     sl_mgr = sess["sl_manager"]
@@ -417,14 +451,49 @@ def api_live_session(dataset: str = "btc", tf: str = "1h",
 
     # Check if any strategy signals SELL while in position.
     strategy_sell = any(s["action"] == "SELL" for s in per_strategy_signals)
-    # Combined vote for entry (BUY if enough strategies agree).
-    combined_buy = buy_score >= 1.5
 
+    # Determine entry signal: either the followed strategy, or combined vote.
+    def _should_buy() -> bool:
+        follow = sess.get("follow_strategy")
+        if follow:
+            for s in per_strategy_signals:
+                if s["name"] == follow and s["action"] == "BUY":
+                    return True
+            return False
+        return buy_score >= sess.get("buy_threshold", 1.5)
+
+    # --- TP check (before SL) ---
+    if position is not None:
+        tp_price = position.get("tp_price")
+        if tp_price is not None and tick_price >= tp_price:
+            # Take-profit hit.
+            ret = ((tick_price / position["entry_price"]) / (fee_factor * fee_factor) - 1.0) * 100.0
+            position["exit_price"] = tick_price
+            position["exit_date"] = tick_date
+            position["exit_reason"] = f"Take-profit hit: {tick_price} >= TP {tp_price}"
+            position["exit_type"] = "take_profit"
+            position["return_pct"] = ret
+            sess["events"].append({
+                "date": tick_date.isoformat(),
+                "price": tick_price,
+                "type": "TP_HIT",
+                "strategy": position.get("strategy_label", "Live"),
+                "reason": position["exit_reason"],
+                "sl_price": position.get("sl_price"),
+            })
+            sess["trade_history"].append(position)
+            sess["position"] = None
+            sess["sl_manager"] = None
+            sess["tp_price"] = None
+            sess["cooldown_countdown"] = sess.get("cooldown_bars", 2)
+            position = None
+            if sl_mgr is not None:
+                sl_mgr.on_sell()
+
+    # --- SL check ---
     if position is not None and sl_mgr is not None and sl_mgr.active:
-        # Check stop-loss on the latest tick.
         sl_exit, sl_reason = sl_mgr.on_bar(tick_price, full_day, sess["history_closes"])
         if sl_exit:
-            # Close the position via SL.
             position["exit_price"] = tick_price
             position["exit_date"] = tick_date
             position["exit_reason"] = sl_reason
@@ -438,19 +507,21 @@ def api_live_session(dataset: str = "btc", tf: str = "1h",
                 "reason": sl_reason,
                 "sl_price": sl_mgr.sl_price,
             })
+            sess["trade_history"].append(position)
             sess["position"] = None
             sess["sl_manager"] = None
-            sl_mgr.on_sell()
+            sess["tp_price"] = None
+            sess["cooldown_countdown"] = sess.get("cooldown_bars", 2)
             position = None
+            sl_mgr.on_sell()
 
+    # --- Strategy SELL exit ---
     if position is not None and strategy_sell:
-        # Close the position via strategy SELL.
         position["exit_price"] = tick_price
         position["exit_date"] = tick_date
         position["exit_reason"] = "Strategy SELL signal"
         position["exit_type"] = "strategy"
         position["return_pct"] = ((tick_price / position["entry_price"]) / (fee_factor * fee_factor) - 1.0) * 100.0
-        # Find which strategy signalled SELL.
         seller = next((s for s in per_strategy_signals if s["action"] == "SELL"), None)
         sess["events"].append({
             "date": tick_date.isoformat(),
@@ -460,35 +531,83 @@ def api_live_session(dataset: str = "btc", tf: str = "1h",
             "reason": seller["reason"] if seller else "Strategy SELL",
             "sl_price": position.get("sl_price"),
         })
+        sess["trade_history"].append(position)
         sess["position"] = None
         sess["sl_manager"] = None
-        sl_mgr.on_sell()
+        sess["tp_price"] = None
+        sess["cooldown_countdown"] = sess.get("cooldown_bars", 2)
         position = None
+        if sl_mgr is not None:
+            sl_mgr.on_sell()
 
-    if position is None and combined_buy:
-        # Open a new position.
+    # --- Re-entry cooldown ---
+    if sess["cooldown_countdown"] > 0:
+        sess["cooldown_countdown"] -= 1
+
+    # --- Circuit breaker: check max drawdown ---
+    if not sess["halted"] and sess["trade_history"]:
+        total_pnl = sum(t.get("return_pct", 0) for t in sess["trade_history"])
+        if total_pnl < -sess.get("max_drawdown_pct", 25.0):
+            sess["halted"] = True
+            sess["events"].append({
+                "date": tick_date.isoformat(),
+                "price": tick_price,
+                "type": "HALT",
+                "strategy": "Circuit Breaker",
+                "reason": f"Max drawdown exceeded: {total_pnl:.1f}%",
+                "sl_price": None,
+            })
+
+    # --- Entry: open a new position ---
+    if (position is None and not sess["halted"]
+            and sess["cooldown_countdown"] <= 0
+            and _should_buy()):
         entry_price = tick_price
         sl_cfg = intraday_config() if any(s.intraday for s in sess["strategies"]) else default_config()
         sl_mgr = StopLossManager(sl_cfg, label="Live")
         sl_mgr.on_buy(entry_price, full_day, sess["history_closes"])
+
+        # Determine TP/SL: prefer signal-provided, fall back to SL manager.
+        tp_price = None
+        sl_price = sl_mgr.current_sl()
+
+        # Look for signal-provided TP/SL from the agreeing strategies.
+        for s in per_strategy_signals:
+            if s["action"] == "BUY":
+                if tp_price is None and s.get("tp_price") is not None:
+                    tp_price = s["tp_price"]
+                if sl_price == sl_mgr.current_sl() and s.get("sl_price") is not None:
+                    sl_price = s["sl_price"]
+
+        if tp_price is not None:
+            sl_mgr.sl_price = sl_price
+
         position = {
             "entry_price": entry_price,
             "entry_date": tick_date,
-            "sl_price": sl_mgr.current_sl(),
+            "sl_price": sl_price,
+            "tp_price": tp_price,
             "entry_confidence": round(buy_score, 2),
+            "strategy_label": "Combined" if not sess.get("follow_strategy") else sess.get("follow_strategy"),
         }
         sess["position"] = position
         sess["sl_manager"] = sl_mgr
+        sess["tp_price"] = tp_price
+
         # Record the BUY event.
         buyers = [s for s in per_strategy_signals if s["action"] == "BUY"]
         top_buyer = buyers[0] if buyers else None
+        event_type = "BUY"
+        if tp_price is not None:
+            event_type = "BUY_TP_SET"
         sess["events"].append({
             "date": tick_date.isoformat(),
             "price": tick_price,
-            "type": "BUY",
+            "type": event_type,
             "strategy": top_buyer["label"] if top_buyer else "Combined",
             "reason": f"Combined vote ({n_buy} buy signals)" if top_buyer else "Combined vote",
-            "sl_price": sl_mgr.current_sl(),
+            "sl_price": sl_price,
+            "tp_price": tp_price,
         })
 
     # Trim events to the last 100.
@@ -508,10 +627,14 @@ def api_live_session(dataset: str = "btc", tf: str = "1h",
         ],
         "events": sess["events"],
         "position": sess["position"],
+        "trade_history": sess["trade_history"][-20:],  # last 20 trades
         "signal_counts": {"buy": n_buy, "sell": n_sell, "hold": n_hold},
         "signals": per_strategy_signals,
         "buy_score": round(buy_score, 2),
         "sell_score": round(sell_score, 2),
+        "halted": sess["halted"],
+        "cooldown_countdown": sess["cooldown_countdown"],
+        "follow_strategy": sess.get("follow_strategy"),
     }
 
 
