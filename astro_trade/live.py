@@ -62,10 +62,10 @@ OKX_BASE = "https://www.okx.com/api/v5"
 PANCHANG_BASE = "https://nityapanchangam.com/api/panchangam.php"
 
 # Maps AstroTrade timeframe keys to Binance kline intervals.
-BINANCE_INTERVALS = {"1d": "1d", "4h": "4h", "1h": "1h"}
+BINANCE_INTERVALS = {"5m": "5m", "15m": "15m", "30m": "30m", "1h": "1h", "4h": "4h", "1d": "1d"}
 
 # Maps AstroTrade timeframe keys to OKX bar parameters.
-OKX_BARS = {"1d": "1D", "4h": "4H", "1h": "1H"}
+OKX_BARS = {"5m": "5", "15m": "15", "30m": "30", "1h": "1H", "4h": "4H", "1d": "1D"}
 
 # Maps AstroTrade timeframe keys to CoinGecko days parameter.
 COINGECKO_DAYS = {"1d": 1, "4h": 7, "1h": 30}
@@ -83,16 +83,25 @@ COINLORE_BASE = "https://api.coinlore.net/api/historical"
 COINPAPRIKA_BASE = "https://api.coinpaprika.com/v1"
 
 # Maps AstroTrade timeframe keys to Kraken OHLC interval (minutes).
-KRAKEN_INTERVALS = {"1d": 1440, "4h": 240, "1h": 60}
+KRAKEN_INTERVALS = {"5m": 5, "15m": 15, "30m": 30, "1h": 60, "4h": 240, "1d": 1440}
 
 # Maps AstroTrade timeframe keys to Coinbase candle granularity (seconds).
-COINBASE_GRANULARITY = {"1d": 86400, "4h": 14400, "1h": 3600}
+COINBASE_GRANULARITY = {"5m": 300, "15m": 900, "30m": 1800, "1h": 3600, "4h": 14400, "1d": 86400}
+
+def _bars_per_day(tf: str) -> int:
+    """Return the number of bars per day for a timeframe."""
+    cfg = TIMEFRAMES[tf]
+    if "minutes" in cfg:
+        return len(cfg["minutes"])
+    return len(cfg["hours"])
+
+
 
 # Bybit public market data.
 BYBIT_BASE = "https://api.bybit.com/v5/market/kline"
 
 # Maps AstroTrade timeframe keys to Bybit kline intervals.
-BYBIT_INTERVALS = {"1d": "D", "4h": "240", "1h": "60"}
+BYBIT_INTERVALS = {"5m": "5", "15m": "15", "30m": "30", "1h": "60", "4h": "240", "1d": "D"}
 
 # ---------------------------------------------------------------------------
 # Live coin registry
@@ -205,7 +214,7 @@ def fetch_binance_klines(symbol: str = "BTCUSDT", tf: str = "1d",
     if tf not in BINANCE_INTERVALS:
         return None
     interval = BINANCE_INTERVALS[tf]
-    limit = min(days * len(TIMEFRAMES[tf]["hours"]), 1000)  # Binance caps at 1000
+    limit = min(days * _bars_per_day(tf), 1000)  # Binance caps at 1000
     if limit < 2:
         limit = 2
     url = f"{BINANCE_BASE}/api/v3/klines?symbol={symbol}&interval={interval}&limit={limit}"
@@ -289,7 +298,7 @@ def fetch_okx_klines(okx_symbol: str = "BTC-USDT", tf: str = "1d",
     if tf not in OKX_BARS:
         return None
     bar = OKX_BARS[tf]
-    limit = min(days * len(TIMEFRAMES[tf]["hours"]), 300)  # OKX caps at 300
+    limit = min(days * _bars_per_day(tf), 300)  # OKX caps at 300
     if limit < 2:
         limit = 2
     url = (f"{OKX_BASE}/market/history-kline"
@@ -332,7 +341,7 @@ def fetch_kraken_klines(pair: str = "XBTUSD", tf: str = "1d",
         return None
     interval = KRAKEN_INTERVALS[tf]
     # Kraken returns up to 720 bars per request.
-    limit = min(days * len(TIMEFRAMES[tf]["hours"]), 720)
+    limit = min(days * _bars_per_day(tf), 720)
     if limit < 2:
         limit = 2
     url = f"{KRAKEN_BASE}?pair={pair}&interval={interval}"
@@ -381,7 +390,7 @@ def fetch_coinbase_klines(product: str = "BTC-USD", tf: str = "1d",
     if tf not in COINBASE_GRANULARITY:
         return None
     granularity = COINBASE_GRANULARITY[tf]
-    limit = min(days * len(TIMEFRAMES[tf]["hours"]), 300)
+    limit = min(days * _bars_per_day(tf), 300)
     if limit < 2:
         limit = 2
     url = f"{COINBASE_BASE}/{product}/{granularity}"
@@ -497,7 +506,7 @@ def fetch_bybit_klines(symbol: str = "BTCUSDT", tf: str = "1d",
     if tf not in BYBIT_INTERVALS:
         return None
     interval = BYBIT_INTERVALS[tf]
-    limit = min(days * len(TIMEFRAMES[tf]["hours"]), 1000)  # Bybit caps at 1000
+    limit = min(days * _bars_per_day(tf), 1000)  # Bybit caps at 1000
     if limit < 2:
         limit = 2
     url = (f"{BYBIT_BASE}?category=spot&symbol={symbol}"
@@ -526,6 +535,140 @@ def fetch_bybit_klines(symbol: str = "BTCUSDT", tf: str = "1d",
             points.append({"date": date, "close": price})
     points.sort(key=lambda p: p["date"])
     return points or None
+
+
+# ---------------------------------------------------------------------------
+# Historical data fetch with date range + pagination
+# ---------------------------------------------------------------------------
+def fetch_historical_binance(symbol: str, tf: str, start: datetime,
+                             end: datetime) -> list[dict] | None:
+    """Fetch historical Binance klines for a date range with pagination.
+
+    Binance returns up to 1000 candles per request. This function pages
+    through the range using the `startTime` parameter. Returns sorted
+    points or None on failure.
+    """
+    if tf not in BINANCE_INTERVALS:
+        return None
+    interval = BINANCE_INTERVALS[tf]
+    # Bar size in minutes for the interval.
+    bar_minutes = {"5m": 5, "15m": 15, "30m": 30, "1h": 60,
+                   "4h": 240, "1d": 1440}[tf]
+    limit = 1000
+    start_ms = int(start.timestamp() * 1000)
+    end_ms = int(end.timestamp() * 1000)
+    all_points: list[dict] = []
+
+    while start_ms <= end_ms:
+        url = (f"{BINANCE_BASE}/api/v3/klines?symbol={symbol}"
+               f"&interval={interval}&startTime={start_ms}"
+               f"&limit={limit}")
+        raw = _get_json(url)
+        if not raw or not isinstance(raw, list) or not raw:
+            break
+        last_ms = 0
+        for k in raw:
+            open_ms, close = k[0], k[4]
+            if open_ms > end_ms:
+                break
+            try:
+                date = datetime.fromtimestamp(open_ms / 1000, tz=timezone.utc)
+                price = float(close)
+            except (ValueError, IndexError, TypeError):
+                continue
+            if price > 0:
+                all_points.append({"date": date, "close": price})
+            last_ms = max(last_ms, open_ms)
+        if len(raw) < limit:
+            break
+        # Advance to next batch (add one bar interval).
+        start_ms = last_ms + bar_minutes * 60 * 1000
+
+    all_points.sort(key=lambda p: p["date"])
+    return all_points or None
+
+
+def fetch_historical_bybit(symbol: str, tf: str, start: datetime,
+                           end: datetime) -> list[dict] | None:
+    """Fetch historical Bybit klines for a date range with pagination."""
+    if tf not in BYBIT_INTERVALS:
+        return None
+    interval = BYBIT_INTERVALS[tf]
+    bar_minutes = {"5m": 5, "15m": 15, "30m": 30, "1h": 60,
+                   "4h": 240, "1d": 1440}[tf]
+    limit = 1000
+    start_ms = int(start.timestamp() * 1000)
+    end_ms = int(end.timestamp() * 1000)
+    all_points: list[dict] = []
+
+    while start_ms <= end_ms:
+        url = (f"{BYBIT_BASE}?category=spot&symbol={symbol}"
+               f"&interval={interval}&start={start_ms}&limit={limit}")
+        raw = _get_json(url)
+        if not raw or not isinstance(raw, dict):
+            break
+        if raw.get("retCode") != 0:
+            break
+        result = raw.get("result")
+        if not result or not isinstance(result, dict):
+            break
+        data = result.get("list")
+        if not data or not isinstance(data, list) or not data:
+            break
+        last_ms = 0
+        for k in data:
+            k_start_ms = int(k[0])
+            if k_start_ms > end_ms:
+                continue
+            try:
+                date = datetime.fromtimestamp(k_start_ms / 1000, tz=timezone.utc)
+                price = float(k[4])
+            except (ValueError, IndexError, TypeError):
+                continue
+            if price > 0:
+                all_points.append({"date": date, "close": price})
+            last_ms = max(last_ms, k_start_ms)
+        if len(data) < limit:
+            break
+        start_ms = last_ms + bar_minutes * 60 * 1000
+
+    all_points.sort(key=lambda p: p["date"])
+    return all_points or None
+
+
+def fetch_historical_series(dataset_id: str, tf: str, start: datetime,
+                            end: datetime) -> list[dict]:
+    """Fetch historical data for a date range with multi-source fallback.
+
+    Tries Binance → Bybit → OKX → synthetic. Returns sorted points.
+    """
+    coin = LIVE_COINS.get(dataset_id)
+    if coin is None:
+        return synthetic_series_tf(tf, days=30, seed=11)
+
+    # 1. Binance (primary, best pagination)
+    live = fetch_historical_binance(coin["symbol"], tf, start, end)
+    if live:
+        return live
+
+    # 2. Bybit
+    live = fetch_historical_bybit(coin["bybit"], tf, start, end)
+    if live:
+        return live
+
+    # 3. OKX (limited to last 300 bars, may not cover full range)
+    live = fetch_okx_klines(coin["okx_symbol"], tf, days=365)
+    if live:
+        # Filter to the requested range.
+        filtered = [p for p in live if start <= p["date"] <= end]
+        if filtered:
+            return filtered
+
+    # 4. Synthetic fallback
+    span_days = max((end - start).days, 7)
+    return synthetic_series_tf(
+        tf, start=start, days=span_days,
+        start_price=coin["default_price"], vol_annual=0.70, seed=11)
 
 
 # ---------------------------------------------------------------------------

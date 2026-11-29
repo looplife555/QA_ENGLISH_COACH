@@ -57,10 +57,14 @@ def synthetic_series(
 
 
 # Supported bar timeframes for multi-timeframe backtests.
+# Hours lists are used for synthetic_series_tf to know bar positions.
 TIMEFRAMES = {
-    "1d": {"label": "Daily", "hours": [0]},
-    "4h": {"label": "4-hour", "hours": [0, 4, 8, 12, 16, 20]},
-    "1h": {"label": "Hourly", "hours": list(range(24))},
+    "5m":  {"label": "5-minute",  "minutes": list(range(0, 1440, 5))},
+    "15m": {"label": "15-minute", "minutes": list(range(0, 1440, 15))},
+    "30m": {"label": "30-minute", "minutes": list(range(0, 1440, 30))},
+    "1h":  {"label": "Hourly",    "hours": list(range(24))},
+    "4h":  {"label": "4-hour",    "hours": [0, 4, 8, 12, 16, 20]},
+    "1d":  {"label": "Daily",     "hours": [0]},
 }
 
 
@@ -81,8 +85,14 @@ def synthetic_series_tf(
     """
     if timeframe not in TIMEFRAMES:
         raise KeyError(f"Unknown timeframe {timeframe!r}. Available: {list(TIMEFRAMES)}")
-    hours = TIMEFRAMES[timeframe]["hours"]
-    bars_per_year = len(hours) * 365
+    cfg = TIMEFRAMES[timeframe]
+    # Build a flat list of bar offsets in minutes from midnight.
+    if "minutes" in cfg:
+        bar_offsets_min = cfg["minutes"]
+    else:
+        bar_offsets_min = [h * 60 for h in cfg["hours"]]
+    bars_per_day = len(bar_offsets_min)
+    bars_per_year = bars_per_day * 365
     per_bar_vol = vol_annual / math.sqrt(bars_per_year)
     rng = random.Random(seed)
 
@@ -92,12 +102,12 @@ def synthetic_series_tf(
         # Day-level regime drift (same cycle structure as the daily series).
         day_drift = 0.00035 * math.sin(i * 0.011) + 0.0002 * math.cos(i * 0.0021 * 20)
         day0 = start + timedelta(days=i)
-        for h in hours:
+        for m in bar_offsets_min:
             # Mild intraday volatility pattern, peaking mid-afternoon UTC.
-            vol_mult = 1.0 + 0.3 * math.sin(2.0 * math.pi * (h - 8) / 24.0)
+            vol_mult = 1.0 + 0.3 * math.sin(2.0 * math.pi * (m / 60.0 - 8) / 24.0)
             shock = rng.gauss(0.0, per_bar_vol * vol_mult)
-            price *= math.exp(day_drift / len(hours) + shock)
-            points.append({"date": day0 + timedelta(hours=h), "close": round(price, 2)})
+            price *= math.exp(day_drift / bars_per_day + shock)
+            points.append({"date": day0 + timedelta(minutes=m), "close": round(price, 2)})
     return points
 
 
