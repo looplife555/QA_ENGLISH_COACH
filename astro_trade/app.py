@@ -79,7 +79,7 @@ async def api_upload(file: UploadFile = File(...)):
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     # Strip any path components and reject traversal / control chars.
     raw_name = os.path.basename(file.filename or "upload.csv")
-    name = raw_name.replace(".csv", "").replace(".", "_").replace("\\", "_").strip()
+    name = raw_name.replace(".csv", "").replace(".", "_").replace("", "_").strip()
     if not name or name in ("_", "..") or any(c in name for c in ("\x00",)):
         return JSONResponse({"error": "Invalid filename"}, status_code=400)
     path = UPLOAD_DIR / f"{name}.csv"
@@ -715,8 +715,8 @@ async function init() {
     `<div class="ev"><span class="d">${esc(e.date)}</span> ${esc(e.detail)}</div>`).join("") ||
     `<div class="muted">No events in the next 60 days.</div>`;
   loadPanchang();
-  $(\"dirTf\").addEventListener("change", loadDirection);
-  $(\"dirRefresh\").addEventListener("click", loadDirection);
+  $("dirTf").addEventListener("change", loadDirection);
+  $("dirRefresh").addEventListener("click", loadDirection);
   // Populate crypto search with live coins only.
   let _liveCoins = d.datasets.filter(x => x.id.endsWith("_live"));
   _liveCoinSelected = _liveCoins[0] ? _liveCoins[0].id : "btc_live";
@@ -729,21 +729,21 @@ async function init() {
 let _liveCoinSelected = "btc_live";
 
 function populateCoinSearch(coins) {
-  const dd = $(\"coinDropdown\");
+  const dd = $("coinDropdown");
   dd.innerHTML = coins.map(c =>
     `<div class="coin-item" data-id="${c.id}">${esc(c.name)}</div>`).join("");
   dd.querySelectorAll(".coin-item").forEach(item =>
     item.addEventListener("click", () => {
       _liveCoinSelected = item.dataset.id;
-      $(\"coinSearch\").value = item.textContent;
-      $(\"coinDropdown\").style.display = "none";
+      $("coinSearch").value = item.textContent;
+      $("coinDropdown").style.display = "none";
       loadDirection();
     }));
 }
 
 function setupCoinSearch() {
-  const input = $(\"coinSearch\");
-  const dd = $(\"coinDropdown\");
+  const input = $("coinSearch");
+  const dd = $("coinDropdown");
   input.addEventListener("focus", () => dd.style.display = "");
   input.addEventListener("input", () => {
     const q = input.value.toLowerCase().trim();
@@ -943,7 +943,7 @@ function draw() {
   const prices = eq0.map(p => p.price);
   const dates = eq0.map(p => p.date);
   const n = prices.length;
-  if (n === 0) { $(\"status\").textContent = \"backtest returned no data\"; return; }
+  if (n === 0) { $("status").textContent = "backtest returned no data"; return; }
   const x = i => PAD.l + (W - PAD.l - PAD.r) * (i / Math.max(n - 1, 1));
   const yv = v => {
     const lo = Math.min(...series), hi = Math.max(...series);
@@ -1044,11 +1044,11 @@ function groupRetro(list) {
 }
 
 async function loadDirection() {
-  const body = $(\"dirBody\");
+  const body = $("dirBody");
   body.className = "muted";
   body.textContent = "loading live direction…";
   try {
-    const tf = $(\"dirTf\").value;
+    const tf = $("dirTf").value;
     const ds = _liveCoinSelected;
     const r = await fetch(`/api/direction?dataset=${encodeURIComponent(ds)}&tf=${tf}&fee=${$("fee").value}`);
     const d = await r.json();
@@ -1069,7 +1069,7 @@ function esc(v) {
 }
 
 function renderDirection(d) {
-  const body = $(\"dirBody\");
+  const body = $("dirBody");
   body.className = "";
   const dir = d.direction;
   const cls = dir === "BUY" ? "dir-buy" : dir === "SELL" ? "dir-sell" : "dir-hold";
@@ -1112,7 +1112,7 @@ function renderDirection(d) {
       </div>
     </div>
     ${pcRows}${mhRows}${liveNote}`;
-  $(\"liveSignals\").innerHTML = d.signals.map(s => {
+  $("liveSignals").innerHTML = d.signals.map(s => {
     const pc = s.action === "BUY" ? "buy" : s.action === "SELL" ? "sell" : "hold";
     return `<tr>
       <td>${esc(s.label)}${s.intraday?' <span class="muted" style="font-size:11px">⚡</span>':''}</td>
@@ -1121,11 +1121,11 @@ function renderDirection(d) {
       <td class="reason">${esc(s.reason)||"—"}</td>
     </tr>`;
   }).join("");
-  $(\"liveCounts\").textContent = `${d.counts.buy} buy · ${d.counts.sell} sell · ${d.counts.hold} hold of ${d.strategies_total} strategies`;
+  $("liveCounts").textContent = `${d.counts.buy} buy · ${d.counts.sell} sell · ${d.counts.hold} hold of ${d.strategies_total} strategies`;
 }
 
 function drawLiveChart(d) {
-  const cv = $(\"liveChart\"), ctx = cv.getContext("2d");
+  const cv = $("liveChart"), ctx = cv.getContext("2d");
   const W = cv.width, H = cv.height, PAD = {l:54, r:16, t:12, b:22};
   ctx.clearRect(0, 0, W, H);
   const sigs = (d.signals || []).filter(s => s.action === "BUY" || s.action === "SELL");
