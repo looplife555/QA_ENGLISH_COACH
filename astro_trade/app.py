@@ -18,6 +18,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 
 from .data import DATASETS, get_dataset, load_csv, synthetic_series, synthetic_series_tf, TIMEFRAMES
 from .engine import run_backtest, live_direction
+from .stoploss import StopLossManager, default_config, intraday_config, assess_astro_risk
 from .ephemeris import compute_day, next_events
 from .live import (fetch_panchang, panchang_summary, live_dataset_choices,
                    fetch_live_series, fetch_live_price, fetch_binance_klines, LIVE_COINS,
@@ -197,6 +198,286 @@ def api_backtest(dataset: str = "btc", fee: float = 10.0,
         "report": report.to_dict(),
         "overlay": {"moon_phases": overlay, "mercury_retro": merc_retro},
     }
+
+
+
+# ---------------------------------------------------------------------------
+# Live session state (module-level, keyed by "dataset:tf")
+# ---------------------------------------------------------------------------
+_live_sessions: dict[str, dict] = {}
+
+
+def _get_live_session(dataset: str, tf: str, fee_bps: float) -> dict:
+    """Get or create a live session for a dataset + timeframe.
+
+    A session holds:
+    - price_history: rolling list of {"date", "close"} bars
+    - events: list of signal events {"date", "price", "type", "strategy", "reason", "sl_price"}
+    - position: current open position dict or None
+    - sl_manager: StopLossManager for the current position
+    - strategies: fresh strategy instances (cloned on each session start)
+    - history_closes: list of close prices for indicator warmup
+    - last_tick: last fetched tick price/timestamp
+    """
+    key = f"{dataset}:{tf}"
+    sess = _live_sessions.get(key)
+    if sess is not None:
+        return sess
+
+    # Fresh strategies for the session.
+    from .strategies import default_strategies
+    strategies = default_strategies()
+
+    # Fetch initial history (last 365 bars at the timeframe).
+    if dataset in DATASETS:
+        cfg = DATASETS[dataset]
+        prices = synthetic_series_tf(tf, days=365,
+                                     start_price=cfg["start_price"],
+                                     vol_annual=cfg["vol"], seed=cfg["seed"])
+        source = "synthetic"
+        is_live = False
+    elif dataset in LIVE_COINS:
+        prices, source, is_live = _live_prices(dataset, tf, 365)
+    elif dataset in _uploads:
+        prices = _uploads[dataset][-365:]
+        source = "uploaded"
+        is_live = False
+    else:
+        prices = synthetic_series_tf(tf, days=365, seed=11)
+        source = "synthetic"
+        is_live = False
+
+    if not prices:
+        prices = synthetic_series_tf(tf, days=365, seed=11)
+        source = "synthetic"
+        is_live = False
+
+    sess = {
+        "price_history": list(prices[-300:]),  # rolling window for the chart
+        "events": [],
+        "position": None,
+        "sl_manager": None,
+        "strategies": strategies,
+        "history_closes": [p["close"] for p in prices],
+        "last_tick": None,
+        "source": source,
+        "is_live": is_live,
+        "fee": fee_bps,
+        "tf": tf,
+        "dataset": dataset,
+    }
+    _live_sessions[key] = sess
+    return sess
+
+
+@app.get("/api/live/session")
+def api_live_session(dataset: str = "btc", tf: str = "1h",
+                     fee: float = 10.0):
+    """Real-time live session: fetches the latest tick, evaluates all
+    strategies, checks stop-loss, and returns the price chart data with
+    BUY/SELL/SL marker events.
+
+    Each poll appends the latest tick to the rolling price history,
+    runs every strategy on the latest bar, and manages a live position
+    with stop-loss. The response includes:
+    - price_history: the rolling price series for the chart
+    - events: list of BUY/SELL/SL marker events (date, price, type, strategy, reason, sl_price)
+    - position: current open position {entry_price, entry_date, sl_price, entry_confidence} or None
+    - signal_counts: buy/sell/hold counts from the latest strategy evaluation
+    - price: the latest tick price
+    - date: the latest tick timestamp
+    - source: data source name
+    - is_live: whether the data is real-time
+    """
+    fee_bps = max(0.0, min(10000.0, fee))
+    if tf not in TIMEFRAMES:
+        return JSONResponse({"error": f"Unknown timeframe {tf!r}"}, status_code=400)
+
+    sess = _get_live_session(dataset, tf, fee_bps)
+
+    # --- Fetch the latest tick price ---
+    tick_price = None
+    tick_date = None
+    if dataset in LIVE_COINS:
+        live_price = fetch_live_price(dataset)
+        if live_price is not None:
+            tick_price, source = live_price
+            tick_date = datetime.now(timezone.utc)
+            sess["is_live"] = True
+            sess["source"] = source
+
+    if tick_price is None:
+        # No live tick available — use the last bar's close as the latest.
+        if sess["price_history"]:
+            tick_price = sess["price_history"][-1]["close"]
+            tick_date = sess["price_history"][-1]["date"]
+        else:
+            return JSONResponse({"error": "No price data available"}, status_code=400)
+
+    # --- Append the tick to the rolling history ---
+    sess["price_history"].append({"date": tick_date, "close": tick_price})
+    sess["history_closes"].append(tick_price)
+    # Keep the rolling window manageable (last 300 bars).
+    if len(sess["price_history"]) > 300:
+        sess["price_history"] = sess["price_history"][-300:]
+
+    # --- Evaluate strategies on the latest bar ---
+    from .ephemeris import compute_day, compute_moon_day
+    groups = _group_by_day_local(sess["price_history"])
+    last_dt = tick_date
+    if last_dt.tzinfo is None:
+        last_dt = last_dt.replace(tzinfo=timezone.utc)
+
+    # Build the astro snapshot for the latest day.
+    try:
+        day_key = last_dt.date()
+        full_day = compute_day(datetime(day_key.year, day_key.month, day_key.day, tzinfo=timezone.utc))
+    except Exception:
+        full_day = compute_moon_day(last_dt)
+
+    # Evaluate each strategy on the latest bar.
+    from .strategies import Action
+    per_strategy_signals = []
+    buy_score = 0.0
+    sell_score = 0.0
+    for strat in sess["strategies"]:
+        # Use full snapshot for day-driven, moon-only for intraday.
+        snap = full_day
+        if strat.intraday:
+            snap = compute_moon_day(last_dt)
+        sig = strat.on_day(snap, tick_price, sess["history_closes"])
+        action = "BUY" if sig.action == Action.BUY else (
+            "SELL" if sig.action == Action.SELL else "HOLD")
+        per_strategy_signals.append({
+            "name": strat.name,
+            "label": strat.label,
+            "action": action,
+            "confidence": round(sig.confidence, 3),
+            "reason": sig.reason,
+        })
+        if action == "BUY":
+            buy_score += sig.confidence
+        elif action == "SELL":
+            sell_score -= sig.confidence
+
+    # --- Manage position + stop-loss ---
+    fee_factor = 1.0 + fee_bps / 10000.0
+    position = sess["position"]
+    sl_mgr = sess["sl_manager"]
+    n_buy = sum(1 for s in per_strategy_signals if s["action"] == "BUY")
+    n_sell = sum(1 for s in per_strategy_signals if s["action"] == "SELL")
+    n_hold = len(per_strategy_signals) - n_buy - n_sell
+
+    # Check if any strategy signals SELL while in position.
+    strategy_sell = any(s["action"] == "SELL" for s in per_strategy_signals)
+    # Combined vote for entry (BUY if enough strategies agree).
+    combined_buy = buy_score >= 1.5
+
+    if position is not None and sl_mgr is not None and sl_mgr.active:
+        # Check stop-loss on the latest tick.
+        sl_exit, sl_reason = sl_mgr.on_bar(tick_price, full_day, sess["history_closes"])
+        if sl_exit:
+            # Close the position via SL.
+            position["exit_price"] = tick_price
+            position["exit_date"] = tick_date
+            position["exit_reason"] = sl_reason
+            position["exit_type"] = "stop_loss"
+            position["return_pct"] = ((tick_price / position["entry_price"]) / (fee_factor * fee_factor) - 1.0) * 100.0
+            sess["events"].append({
+                "date": tick_date.isoformat(),
+                "price": tick_price,
+                "type": "SELL",
+                "strategy": "Stop-Loss",
+                "reason": sl_reason,
+                "sl_price": sl_mgr.sl_price,
+            })
+            sess["position"] = None
+            sess["sl_manager"] = None
+            sl_mgr.on_sell()
+            position = None
+
+    if position is not None and strategy_sell:
+        # Close the position via strategy SELL.
+        position["exit_price"] = tick_price
+        position["exit_date"] = tick_date
+        position["exit_reason"] = "Strategy SELL signal"
+        position["exit_type"] = "strategy"
+        position["return_pct"] = ((tick_price / position["entry_price"]) / (fee_factor * fee_factor) - 1.0) * 100.0
+        # Find which strategy signalled SELL.
+        seller = next((s for s in per_strategy_signals if s["action"] == "SELL"), None)
+        sess["events"].append({
+            "date": tick_date.isoformat(),
+            "price": tick_price,
+            "type": "SELL",
+            "strategy": seller["label"] if seller else "Strategy",
+            "reason": seller["reason"] if seller else "Strategy SELL",
+            "sl_price": position.get("sl_price"),
+        })
+        sess["position"] = None
+        sess["sl_manager"] = None
+        sl_mgr.on_sell()
+        position = None
+
+    if position is None and combined_buy:
+        # Open a new position.
+        entry_price = tick_price
+        sl_cfg = intraday_config() if any(s.intraday for s in sess["strategies"]) else default_config()
+        sl_mgr = StopLossManager(sl_cfg, label="Live")
+        sl_mgr.on_buy(entry_price, full_day, sess["history_closes"])
+        position = {
+            "entry_price": entry_price,
+            "entry_date": tick_date,
+            "sl_price": sl_mgr.current_sl(),
+            "entry_confidence": round(buy_score, 2),
+        }
+        sess["position"] = position
+        sess["sl_manager"] = sl_mgr
+        # Record the BUY event.
+        buyers = [s for s in per_strategy_signals if s["action"] == "BUY"]
+        top_buyer = buyers[0] if buyers else None
+        sess["events"].append({
+            "date": tick_date.isoformat(),
+            "price": tick_price,
+            "type": "BUY",
+            "strategy": top_buyer["label"] if top_buyer else "Combined",
+            "reason": f"Combined vote ({n_buy} buy signals)" if top_buyer else "Combined vote",
+            "sl_price": sl_mgr.current_sl(),
+        })
+
+    # Trim events to the last 100.
+    if len(sess["events"]) > 100:
+        sess["events"] = sess["events"][-100:]
+
+    return {
+        "dataset": dataset,
+        "timeframe": tf,
+        "price": tick_price,
+        "date": tick_date.isoformat(),
+        "source": sess["source"],
+        "is_live": sess["is_live"],
+        "price_history": [
+            {"date": p["date"].isoformat(), "close": p["close"]}
+            for p in sess["price_history"]
+        ],
+        "events": sess["events"],
+        "position": sess["position"],
+        "signal_counts": {"buy": n_buy, "sell": n_sell, "hold": n_hold},
+        "signals": per_strategy_signals,
+        "buy_score": round(buy_score, 2),
+        "sell_score": round(sell_score, 2),
+    }
+
+
+def _group_by_day_local(prices: list[dict]) -> list[tuple]:
+    """Group bars by calendar day (local helper for live session)."""
+    groups: list[tuple] = []
+    for p in prices:
+        d = p["date"].date() if hasattr(p["date"], "date") else p["date"]
+        if groups and groups[-1][0] == d:
+            groups[-1][1].append(p)
+        else:
+            groups.append((d, [p]))
+    return groups
 
 
 def _tf_bar_minutes(tf: str) -> int:
@@ -392,7 +673,7 @@ HTML_PAGE = """<!doctype html>
   /* Canvas — use CSS to set display size, JS sets internal resolution */
   canvas { width: 100%; display: block; border-radius: 6px; }
   #chart { height: 380px; }
-  #liveChart { height: 240px; }
+  #liveChart { height: 380px; }
 
   /* Tables */
   .table-wrap { overflow-x: auto; }
@@ -431,6 +712,13 @@ HTML_PAGE = """<!doctype html>
   .lg-sell::before { background: var(--red); }
   .lg-new::before { background: var(--blue); }
   .lg-full::before { background: var(--purple); }
+  .lg-sl::before { background: var(--orange, #d29922); }
+  #livePosition { font-size: 12.5px; }
+  #livePosition .pos-card {
+    display: inline-block; padding: 6px 12px; margin-right: 8px;
+    background: var(--panel2); border-radius: 6px; border: 1px solid var(--line);
+  }
+  #livePosition .pos-card b { color: var(--fg); }
   .lg-retro::before { background: rgba(248,81,73,.35); }
   .lg-eq::before { background: var(--amber); }
 
@@ -657,13 +945,33 @@ HTML_PAGE = """<!doctype html>
     </div>
 
     <div class="panel">
-      <h2>Live session <span class="muted">· what every strategy says right now (latest bar)</span></h2>
-      <canvas id="liveChart"></canvas>
+      <h2>Live session <span class="muted">· real-time price with BUY/SELL/SL markers</span></h2>
+      <div class="controls" style="justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:10px">
+        <div class="controls" style="flex-wrap:wrap;gap:8px">
+          <button id="liveStart" style="background:var(--green)">▶ Start live</button>
+          <button id="liveStop" style="background:var(--red);display:none">■ Stop</button>
+          <label class="ctl" style="display:flex;align-items:center;gap:6px">
+            <input id="liveAuto" type="checkbox" checked style="width:auto"> Auto-refresh
+          </label>
+          <label class="ctl" style="display:flex;align-items:center;gap:6px">
+            Interval
+            <select id="liveInterval" style="width:auto;padding:4px 8px">
+              <option value="5000">5s</option>
+              <option value="10000" selected>10s</option>
+              <option value="15000">15s</option>
+              <option value="30000">30s</option>
+            </select>
+          </label>
+        </div>
+        <div id="liveStatus" class="muted" style="font-size:12px"></div>
+      </div>
+      <canvas id="liveChart" style="height:380px"></canvas>
       <div class="legend">
-        <span class="lg-buy">BUY signal</span><span class="lg-sell">SELL signal</span>
-        <span class="lg-new">price line</span>
+        <span class="lg-buy">BUY</span><span class="lg-sell">SELL</span>
+        <span class="lg-sl">Stop-Loss</span><span class="lg-new">price</span>
         <span id="liveCounts" class="muted"></span>
       </div>
+      <div id="livePosition" style="margin-top:10px"></div>
     </div>
 
     <div class="grid2-wide">
@@ -701,10 +1009,14 @@ function switchTab(which) {
   $(tabs[which]).classList.add("active");
   Object.values(views).forEach(v => $(v).style.display = "none");
   $(views[which]).style.display = "";
-  if (which === "live" && !_liveLoaded) {
-    _liveLoaded = true;
-    loadDirection();
-    loadPanchang();
+  if (which === "live") {
+    if (!_liveLoaded) {
+      _liveLoaded = true;
+      loadDirection();
+      loadPanchang();
+    }
+    setupCanvas($("liveChart"));
+    if (_liveSessionData) drawLiveChart(_liveSessionData);
   }
 }
 
@@ -1202,38 +1514,210 @@ function renderDirection(d) {
 
 function drawLiveChart(d) {
   const cv = $("liveChart"), ctx = cv.getContext("2d");
-  const W = cv.width, H = cv.height, PAD = {l:54, r:16, t:12, b:22};
+  const W = cv.width / (window.devicePixelRatio || 1), H = cv.height / (window.devicePixelRatio || 1);
+  const PAD = {l: 54, r: 16, t: 14, b: 24};
   ctx.clearRect(0, 0, W, H);
-  const sigs = (d.signals || []).filter(s => s.action === "BUY" || s.action === "SELL");
-  if (!sigs.length) {
+
+  const hist = d.price_history || [];
+  if (!hist.length) {
     ctx.fillStyle = "#8b949e"; ctx.font = "13px sans-serif";
-    ctx.fillText("No active BUY/SELL signals on the latest bar.", PAD.l, H/2);
+    ctx.fillText("No price data. Start the live session.", PAD.l, H / 2);
     return;
   }
-  const n = sigs.length;
-  const x = i => PAD.l + (W - PAD.l - PAD.r) * ((i + 0.5) / n);
-  const top = PAD.t + 24;
-  const bot = H - PAD.b;
-  const mid = (top + bot) / 2;
+
+  const prices = hist.map(p => p.close);
+  const events = d.events || [];
+  const pos = d.position;
+
+  // Y range with padding for markers.
+  let lo = Math.min(...prices), hi = Math.max(...prices);
+  // Include SL price in range if there's an open position.
+  if (pos && pos.sl_price) { lo = Math.min(lo, pos.sl_price); hi = Math.max(hi, pos.sl_price); }
+  const range = hi - lo;
+  if (range < 1e-9) { lo -= 1; hi += 1; }
+  const pad = range * 0.08;
+  lo -= pad; hi += pad;
+
+  const n = prices.length;
+  const x = i => PAD.l + (W - PAD.l - PAD.r) * (i / Math.max(n - 1, 1));
+  const yp = p => H - PAD.b - (H - PAD.t - PAD.b) * ((p - lo) / Math.max(hi - lo, 1e-9));
+
+  // Grid lines.
   ctx.strokeStyle = "#2d333b"; ctx.lineWidth = 1;
-  ctx.beginPath(); ctx.moveTo(PAD.l, mid); ctx.lineTo(W - PAD.r, mid); ctx.stroke();
-  ctx.fillStyle = "#8b949e"; ctx.font = "11px sans-serif"; ctx.textAlign = "right";
-  ctx.fillText("BUY", PAD.l - 6, top - 6);
-  ctx.fillText("SELL", PAD.l - 6, bot + 12);
-  sigs.forEach((s, i) => {
-    const xx = x(i);
-    const buy = s.action === "BUY";
-    const yy = buy ? top + (bot - top) * 0.12 : bot - (bot - top) * 0.12;
-    ctx.fillStyle = buy ? "#3fb950" : "#f85149";
-    ctx.beginPath(); ctx.arc(xx, yy, 7, 0, 7); ctx.fill();
-    ctx.fillStyle = "#8b949e"; ctx.font = "10px sans-serif"; ctx.textAlign = "center";
-    const label = s.label.length > 16 ? s.label.slice(0, 15) + "…" : s.label;
-    ctx.fillText(label, xx, buy ? yy - 12 : yy + 18);
+  ctx.fillStyle = "#8b949e"; ctx.font = "10px sans-serif"; ctx.textAlign = "right";
+  for (let g = 0; g <= 4; g++) {
+    const yy = PAD.t + (H - PAD.t - PAD.b) * g / 4;
+    ctx.beginPath(); ctx.moveTo(PAD.l, yy); ctx.lineTo(W - PAD.r, yy); ctx.stroke();
+    const val = hi - (hi - lo) * g / 4;
+    ctx.fillText(val.toLocaleString(undefined, {maximumFractionDigits: 2}), PAD.l - 6, yy + 3);
+  }
+
+  // Time labels (first, middle, last).
+  ctx.textAlign = "center"; ctx.fillStyle = "#8b949e"; ctx.font = "9px sans-serif";
+  const labelIdx = [0, Math.floor(n / 2), n - 1];
+  labelIdx.forEach(i => {
+    if (i >= 0 && i < n) {
+      const dt = new Date(hist[i].date);
+      const label = dt.toLocaleString(undefined, {month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"});
+      ctx.fillText(label, x(i), H - PAD.b + 14);
+    }
   });
+
+  // Stop-loss line (dashed orange) for open position.
+  if (pos && pos.sl_price) {
+    const slY = yp(pos.sl_price);
+    ctx.strokeStyle = "#d29922";
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([6, 4]);
+    ctx.beginPath();
+    ctx.moveTo(PAD.l, slY); ctx.lineTo(W - PAD.r, slY);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    // SL label.
+    ctx.fillStyle = "#d29922"; ctx.font = "10px sans-serif"; ctx.textAlign = "right";
+    ctx.fillText("SL " + pos.sl_price.toLocaleString(undefined, {maximumFractionDigits: 2}), W - PAD.r - 4, slY - 4);
+  }
+
+  // Price line.
+  ctx.strokeStyle = "#58a6ff"; ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  prices.forEach((p, i) => {
+    const xx = x(i), yy = yp(p);
+    if (i === 0) ctx.moveTo(xx, yy); else ctx.lineTo(xx, yy);
+  });
+  ctx.stroke();
+
+  // Draw BUY/SELL marker events on the chart.
+  events.forEach(ev => {
+    const dt = new Date(ev.date);
+    // Find the closest bar index by time.
+    const targetMs = dt.getTime();
+    let closestIdx = 0, closestDist = Infinity;
+    for (let i = 0; i < n; i++) {
+      const dm = new Date(hist[i].date).getTime();
+      const dist = Math.abs(dm - targetMs);
+      if (dist < closestDist) { closestDist = dist; closestIdx = i; }
+    }
+    // Only draw markers within 5 bars of the event time to avoid clutter.
+    if (closestDist > 6 * 86400000) return;
+
+    const xx = x(closestIdx);
+    const yy = yp(ev.price);
+    const isBuy = ev.type === "BUY";
+    ctx.fillStyle = isBuy ? "#3fb950" : "#f85149";
+    ctx.strokeStyle = isBuy ? "#3fb950" : "#f85149";
+    ctx.lineWidth = 1.5;
+
+    // Draw a triangle marker.
+    ctx.beginPath();
+    if (isBuy) {
+      // Up triangle below the price point.
+      ctx.moveTo(xx, yy + 12);
+      ctx.lineTo(xx - 6, yy + 24);
+      ctx.lineTo(xx + 6, yy + 24);
+    } else {
+      // Down triangle above the price point.
+      ctx.moveTo(xx, yy - 12);
+      ctx.lineTo(xx - 6, yy - 24);
+      ctx.lineTo(xx + 6, yy - 24);
+    }
+    ctx.closePath();
+    ctx.fill();
+
+    // Small text label with price.
+    ctx.fillStyle = isBuy ? "#3fb950" : "#f85149";
+    ctx.font = "9px sans-serif"; ctx.textAlign = "center";
+    ctx.fillText(ev.price.toLocaleString(undefined, {maximumFractionDigits: 0}), xx, isBuy ? yy + 34 : yy - 30);
+  });
+
+  // Current price dot at the right edge.
+  const lastPrice = prices[n - 1];
+  const lastY = yp(lastPrice);
+  ctx.fillStyle = "#58a6ff";
+  ctx.beginPath(); ctx.arc(W - PAD.r, lastY, 4, 0, 7); ctx.fill();
+
+  // Title.
   ctx.textAlign = "left";
-  ctx.fillStyle = "#8b949e"; ctx.font = "11px sans-serif";
-  ctx.fillText("Strategy signals on latest bar (" + d.date + " · " + d.timeframe + ")", PAD.l, H - 6);
+  ctx.fillStyle = "#8b949e"; ctx.font = "10px sans-serif";
+  const srcLabel = d.is_live ? "● LIVE · " + (d.source || "") : "○ " + (d.source || "synthetic");
+  ctx.fillText(srcLabel + " · " + d.timeframe + " · " + new Date(d.date).toLocaleString(), PAD.l, H - 6);
+
+  ctx.textAlign = "left";
 }
+
+// ---------------------------------------------------------------------------
+// Live session polling (real-time price chart with BUY/SELL/SL markers)
+// ---------------------------------------------------------------------------
+let _liveTimer = null;
+let _liveSessionData = null;
+
+async function fetchLiveSession() {
+  const tf = $("dirTf").value;
+  const ds = _liveCoinSelected;
+  const r = await fetch(`/api/live/session?dataset=${encodeURIComponent(ds)}&tf=${tf}&fee=${$("fee").value}`);
+  const d = await r.json();
+  if (d.error) throw new Error(d.error);
+  _liveSessionData = d;
+  setupCanvas($("liveChart"));
+  drawLiveChart(d);
+  renderLivePosition(d);
+  $("liveCounts").textContent = `${d.signal_counts.buy} buy · ${d.signal_counts.sell} sell · ${d.signal_counts.hold} hold`;
+  $("liveStatus").textContent = `price ${Number(d.price).toLocaleString(undefined, {maximumFractionDigits: 2})} · ${d.is_live ? "LIVE" : "cached"} · ${new Date(d.date).toLocaleTimeString()}`;
+}
+
+function renderLivePosition(d) {
+  const el = $("livePosition");
+  const pos = d.position;
+  if (!pos) {
+    el.innerHTML = `<span class="muted">No open position · waiting for BUY signal (vote score ${d.buy_score})</span>`;
+    return;
+  }
+  const ret = ((pos.entry_price ? 0 : 0));
+  const slDist = ((pos.sl_price / pos.entry_price) - 1) * 100;
+  el.innerHTML = `
+    <span class="pos-card">
+      <b>OPEN</b> · entry ${Number(pos.entry_price).toLocaleString(undefined, {maximumFractionDigits: 2})}
+      · SL ${Number(pos.sl_price).toLocaleString(undefined, {maximumFractionDigits: 2})} (${slDist.toFixed(1)}%)
+      · conf ${pos.entry_confidence.toFixed(2)}
+    </span>`;
+}
+
+function startLive() {
+  if (_liveTimer) return;
+  $("liveStart").style.display = "none";
+  $("liveStop").style.display = "";
+  fetchLiveSession().catch(e => {
+    $("liveStatus").textContent = "Error: " + e.message;
+  });
+  const interval = parseInt($("liveInterval").value);
+  _liveTimer = setInterval(() => {
+    if ($("liveAuto").checked) {
+      fetchLiveSession().catch(() => {});
+    }
+  }, interval);
+}
+
+function stopLive() {
+  if (_liveTimer) {
+    clearInterval(_liveTimer);
+    _liveTimer = null;
+  }
+  $("liveStart").style.display = "";
+  $("liveStop").style.display = "none";
+  $("liveStatus").textContent = "Stopped";
+}
+
+// Wire up live controls.
+document.addEventListener("DOMContentLoaded", () => {
+  $("liveStart").addEventListener("click", startLive);
+  $("liveStop").addEventListener("click", stopLive);
+  $("liveInterval").addEventListener("change", () => {
+    if (_liveTimer) {
+      stopLive();
+      startLive();
+    }
+  });
+});
 
 init();
 </script>
