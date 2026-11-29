@@ -24,6 +24,11 @@ class Trade:
     exit_price: float | None
     return_pct: float | None
     reason: str
+    timeframe: str = ""
+    bars_held: int = 0
+    entry_confidence: float = 0.0
+    exit_confidence: float = 0.0
+    pnl: float | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -33,6 +38,11 @@ class Trade:
             "exit_price": self.exit_price,
             "return_pct": round(self.return_pct, 2) if self.return_pct is not None else None,
             "reason": self.reason,
+            "timeframe": self.timeframe,
+            "bars_held": self.bars_held,
+            "entry_confidence": self.entry_confidence,
+            "exit_confidence": self.exit_confidence,
+            "pnl": round(self.pnl, 2) if self.pnl is not None else None,
         }
 
 
@@ -158,7 +168,7 @@ def _executions(strategy: Strategy, prices: list[dict], astro_by_day: dict,
 def _run_one(name: str, label: str, description: str, strategy: Strategy,
              prices: list[dict], astro_by_day: dict, groups: list[tuple],
              initial: float, fee_bps: float, bars_per_year: int = 365,
-             moon_cache: dict | None = None) -> StrategyResult:
+             moon_cache: dict | None = None, timeframe: str = "1d") -> StrategyResult:
     """Run one strategy. Day-driven strategies are consulted once per calendar
     day and execute at that day's first bar close; intraday strategies are
     consulted at every bar with a Moon-only snapshot and execute at that
@@ -169,6 +179,7 @@ def _run_one(name: str, label: str, description: str, strategy: Strategy,
     trades: list[Trade] = []
     signals_out: list[dict] = []
     open_trade: Trade | None = None
+    entry_bar_idx = -1
     moon_cache = moon_cache if moon_cache is not None else {}
 
     fee = 1.0 + fee_bps / 10000.0
@@ -183,7 +194,9 @@ def _run_one(name: str, label: str, description: str, strategy: Strategy,
             shares = cash / (price * fee)
             cash = 0.0
             position = True
-            open_trade = Trade(a.date, None, price, None, None, sig.reason)
+            entry_bar_idx = len(equity)
+            open_trade = Trade(a.date, None, price, None, None, sig.reason,
+                               timeframe=timeframe, entry_confidence=sig.confidence)
             signals_out.append({"date": a.date.date().isoformat(), "action": "BUY",
                                 "confidence": sig.confidence, "reason": sig.reason})
         elif sig.action == Action.SELL and position:
@@ -193,6 +206,9 @@ def _run_one(name: str, label: str, description: str, strategy: Strategy,
             open_trade.exit_date = a.date
             open_trade.exit_price = price
             open_trade.return_pct = ((price / open_trade.entry_price) / (fee * fee) - 1.0) * 100.0
+            open_trade.exit_confidence = sig.confidence
+            open_trade.bars_held = len(equity) - entry_bar_idx
+            open_trade.pnl = cash - initial
             trades.append(open_trade)
             open_trade = None
             signals_out.append({"date": a.date.date().isoformat(), "action": "SELL",
@@ -212,6 +228,8 @@ def _run_one(name: str, label: str, description: str, strategy: Strategy,
         open_trade.exit_date = last_snapshot.date
         open_trade.exit_price = last_price
         open_trade.return_pct = ((last_price / open_trade.entry_price) / (fee * fee) - 1.0) * 100.0
+        open_trade.bars_held = len(equity) - entry_bar_idx
+        open_trade.pnl = cash + shares * last_price - initial
         trades.append(open_trade)
 
     return StrategyResult(
@@ -235,7 +253,8 @@ def _combined_result(strategies: list[Strategy], results: list[StrategyResult],
                      prices: list[dict], astro_by_day: dict, groups: list[tuple],
                      initial: float, fee_bps: float,
                      bars_per_year: int = 365,
-                     moon_cache: dict | None = None) -> StrategyResult:
+                     moon_cache: dict | None = None,
+                     timeframe: str = "1d") -> StrategyResult:
     """Aggregate: confidence-weighted vote across all strategies (day-driven,
     on fresh strategy clones). Intraday strategies contribute their
     first-bar state to the vote; their full per-bar signals are used in
@@ -247,6 +266,7 @@ def _combined_result(strategies: list[Strategy], results: list[StrategyResult],
     signals_out: list[dict] = []
     fee = 1.0 + fee_bps / 10000.0
     open_trade: Trade | None = None
+    entry_bar_idx = -1
     history: list[float] = []
     moon_cache = moon_cache if moon_cache is not None else {}
     clones = [_clone(s) for s in strategies]
@@ -278,7 +298,10 @@ def _combined_result(strategies: list[Strategy], results: list[StrategyResult],
             shares = cash / (first_price * fee)
             cash = 0.0
             position = True
-            open_trade = Trade(a.date, None, first_price, None, None, "Combined vote: " + "; ".join(notes))
+            entry_bar_idx = len(equity)
+            open_trade = Trade(a.date, None, first_price, None, None,
+                               "Combined vote: " + "; ".join(notes),
+                               timeframe=timeframe, entry_confidence=round(score, 2))
             signals_out.append({"date": day_date.isoformat(), "action": "BUY",
                                 "confidence": round(score, 2), "reason": "Combined vote: " + "; ".join(notes)})
         elif score <= -1.5 and position:
@@ -288,10 +311,13 @@ def _combined_result(strategies: list[Strategy], results: list[StrategyResult],
             open_trade.exit_date = a.date
             open_trade.exit_price = first_price
             open_trade.return_pct = ((first_price / open_trade.entry_price) / (fee * fee) - 1.0) * 100.0
+            open_trade.exit_confidence = round(abs(score), 2)
+            open_trade.bars_held = len(equity) - entry_bar_idx
+            open_trade.pnl = cash - initial
             trades.append(open_trade)
             open_trade = None
             signals_out.append({"date": day_date.isoformat(), "action": "SELL",
-                                "confidence": round(score, 2), "reason": "Combined vote: " + "; ".join(notes)})
+                                "confidence": round(abs(score), 2), "reason": "Combined vote: " + "; ".join(notes)})
 
         for bar in bars:
             value = cash + shares * bar["close"]
@@ -306,6 +332,8 @@ def _combined_result(strategies: list[Strategy], results: list[StrategyResult],
         open_trade.exit_date = astro_by_day[groups[-1][0]].date
         open_trade.exit_price = last_price
         open_trade.return_pct = ((last_price / open_trade.entry_price) / (fee * fee) - 1.0) * 100.0
+        open_trade.bars_held = len(equity) - entry_bar_idx
+        open_trade.pnl = cash + shares * last_price - initial
         trades.append(open_trade)
 
     return StrategyResult(
@@ -335,6 +363,7 @@ def run_backtest(
     initial_cash: float = 10_000.0,
     fee_bps: float = 10.0,
     bars_per_year: int | None = None,
+    timeframe: str = "1d",
 ) -> BacktestReport:
     """Run every strategy (and the combined vote) over price data.
 
@@ -355,7 +384,7 @@ def run_backtest(
     for strat in strategies:
         res = _run_one(strat.name, strat.label, strat.description, strat,
                        prices, astro_by_day, groups, initial_cash, fee_bps,
-                       bars_per_year, moon_cache)
+                       bars_per_year, moon_cache, timeframe=timeframe)
         results.append(res)
 
     # Buy & hold benchmark.
@@ -372,7 +401,8 @@ def run_backtest(
     bh_metrics["total_return_pct"] = round(bh_return, 2)
 
     combined = _combined_result(strategies, results, prices, astro_by_day, groups,
-                                initial_cash, fee_bps, bars_per_year, moon_cache)
+                                initial_cash, fee_bps, bars_per_year, moon_cache,
+                                timeframe=timeframe)
     return BacktestReport(results=results, buy_and_hold=bh_metrics, combined=combined)
 
 

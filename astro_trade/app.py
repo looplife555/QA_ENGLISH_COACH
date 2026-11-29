@@ -139,7 +139,8 @@ def api_backtest(dataset: str = "btc", fee: float = 10.0,
 
     # Fresh strategies for every run (they are stateful).
     strategies = default_strategies()
-    report = run_backtest(prices, strategies=strategies, initial_cash=10_000.0, fee_bps=fee)
+    report = run_backtest(prices, strategies=strategies, initial_cash=10_000.0,
+                          fee_bps=fee, timeframe=tf)
 
     # Astro calendar overlay for the chart (phases + retrogrades).
     first, last = prices[0]["date"], prices[-1]["date"]
@@ -167,6 +168,7 @@ def api_backtest(dataset: str = "btc", fee: float = 10.0,
     return {
         "dataset": dataset,
         "range": {"start": first.date().isoformat(), "end": last.date().isoformat()},
+        "timeframe": tf,
         "report": report.to_dict(),
         "overlay": {"moon_phases": overlay, "mercury_retro": merc_retro},
     }
@@ -420,6 +422,24 @@ HTML_PAGE = """<!doctype html>
   #sigList::-webkit-scrollbar-thumb { background: var(--line); border-radius: 3px; }
   #sigList .s { padding: 6px 4px; border-bottom: 1px solid var(--line); }
 
+  /* Trades expansion */
+  tr.trades-row td { padding: 0; border-bottom: 1px solid var(--line); }
+  .trades-wrap { padding: 12px 16px 16px 16px; background: var(--panel2); }
+  .trades-wrap .trades-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+  .trades-wrap .trades-head h3 { margin: 0; font-size: 13px; font-weight: 600; color: var(--fg); }
+  .trades-wrap .trades-head .count { font-size: 12px; color: var(--mut); }
+  .trades-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  .trades-table th { color: var(--mut); font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: .03em; padding: 6px 8px; text-align: right; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  .trades-table th:first-child, .trades-table td:first-child { text-align: center; width: 30px; }
+  .trades-table th:nth-child(2), .trades-table td:nth-child(2),
+  .trades-table th:nth-child(3), .trades-table td:nth-child(3),
+  .trades-table th:last-child, .trades-table td:last-child { text-align: left; }
+  .trades-table td { padding: 6px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  .trades-table tr:hover td { background: var(--panel); }
+  .trades-table .pnl-pos { color: var(--green); }
+  .trades-table .pnl-neg { color: var(--red); }
+  .trades-empty { padding: 12px; color: var(--mut); font-size: 13px; }
+
   /* Direction hero */
   .dir-hero {
     display: flex; align-items: center; gap: 24px; flex-wrap: wrap;
@@ -550,7 +570,7 @@ HTML_PAGE = """<!doctype html>
     </div>
 
     <div class="panel">
-      <h2>Strategy performance <span class="muted">(click a row to see its signals)</span></h2>
+      <h2>Strategy performance <span class="muted">(click a row to expand &amp; see trades)</span></h2>
       <div class="table-wrap">
         <table>
           <thead><tr>
@@ -560,6 +580,11 @@ HTML_PAGE = """<!doctype html>
           <tbody id="stratRows"></tbody>
         </table>
       </div>
+    </div>
+
+    <div class="panel" id="tradesPanel" style="display:none">
+      <h2 id="tradesTitle">Trades</h2>
+      <div id="tradesBody" class="muted">Click a strategy row above to see its trades.</div>
     </div>
 
     <div class="panel">
@@ -839,7 +864,7 @@ function renderTables() {
       <td>${s.metrics.win_rate_pct}%</td>
     </tr>`).join("");
   document.querySelectorAll("#stratRows tr.row").forEach(tr =>
-    tr.addEventListener("click", () => { selected = tr.dataset.name; renderTables(); renderSigs(); draw(); }));
+    tr.addEventListener("click", () => { selected = tr.dataset.name; renderTables(); renderSigs(); renderTrades(); draw(); }));
   renderSigs();
 }
 
@@ -854,6 +879,54 @@ function renderSigs() {
     <div class="s"><span class="pill ${sig.action === "BUY" ? "bull" : sig.action === "SELL" ? "bear" : "neu"}">${esc(sig.action)}</span>
     <span class="d">${esc(sig.date)}</span> · ${esc(sig.reason)}</div>`).join("")
     : "<div class='muted'>No trade signals.</div>";
+}
+
+
+function renderTrades() {
+  const rep = DATA.report;
+  const s = (rep.combined && rep.combined.name === selected) ? rep.combined
+            : rep.strategies.find(x => x.name === selected);
+  const panel = $("#tradesPanel"), body = $("#tradesBody"), title = $("#tradesTitle");
+  if (!s) { panel.style.display = "none"; return; }
+  panel.style.display = "";
+  title.textContent = "Trades · " + s.label;
+  const tf = (DATA && DATA.timeframe) || "1d";
+  const trades = s.trades || [];
+  if (!trades.length) {
+    body.innerHTML = "<div class='trades-empty'>No trades for this strategy in the selected period.</div>";
+    return;
+  }
+  body.innerHTML = `
+    <div class="trades-wrap">
+      <div class="trades-head">
+        <h3>${trades.length} trades · ${esc(tf)} timeframe</h3>
+        <span class="count">Entry / Exit dates in UTC</span>
+      </div>
+      <table class="trades-table">
+        <thead><tr>
+          <th>#</th><th>Entry Date</th><th>Exit Date</th><th>TF</th>
+          <th>Buy Price</th><th>Sell Price</th><th>Return %</th>
+          <th>P&amp;L</th><th>Bars</th><th>Entry Conf</th>
+          <th>Exit Conf</th><th>Reason</th>
+        </tr></thead>
+        <tbody>${trades.map((t, i) => `
+          <tr>
+            <td>${i + 1}</td>
+            <td>${esc(t.entry_date || "—")}</td>
+            <td>${esc(t.exit_date || "—")}</td>
+            <td>${esc(t.timeframe || tf)}</td>
+            <td>${t.entry_price != null ? t.entry_price.toFixed(2) : "—"}</td>
+            <td>${t.exit_price != null ? t.exit_price.toFixed(2) : "—"}</td>
+            <td class="${(t.return_pct || 0) >= 0 ? "pos" : "neg"}">${fmtPct(t.return_pct)}</td>
+            <td class="${(t.pnl || 0) >= 0 ? "pnl-pos" : "pnl-neg"}">${t.pnl != null ? (t.pnl >= 0 ? "+" : "") + t.pnl.toFixed(2) : "—"}</td>
+            <td>${t.bars_held || 0}</td>
+            <td>${t.entry_confidence ? t.entry_confidence.toFixed(2) : "—"}</td>
+            <td>${t.exit_confidence ? t.exit_confidence.toFixed(2) : "—"}</td>
+            <td style="white-space:normal;max-width:280px" class="muted">${esc(t.reason || "—")}</td>
+          </tr>`).join("")}
+        </tbody>
+      </table>
+    </div>`;
 }
 
 function draw() {
