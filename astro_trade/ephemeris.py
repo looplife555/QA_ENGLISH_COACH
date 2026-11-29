@@ -56,7 +56,7 @@ def _to_ecliptic_lon(cls, dt: datetime) -> tuple[float, float]:
     """Geocentric ecliptic longitude/latitude (degrees) of a body at UTC dt."""
     body = cls()
     body.compute(ephem.Date(dt.replace(tzinfo=timezone.utc)))
-    ecl = ephem.Ecliptic(float(body.a_ra), float(body.a_dec))
+    ecl = ephem.Ecliptic(body)
     return math.degrees(float(ecl.lon)) % 360.0, math.degrees(float(ecl.lat))
 
 
@@ -77,8 +77,26 @@ def retrograde_status(dt: datetime) -> dict[str, bool]:
         a = _to_ecliptic_lon(cls, dt)[0]
         b = _to_ecliptic_lon(cls, dt + timedelta(hours=12))[0]
         delta = (b - a + 180.0) % 360.0 - 180.0
-        out[name] = delta < -0.15  # slow turnaround days land in the grey zone
+        # Any backward motion in ecliptic longitude = retrograde. A small
+        # negative epsilon guards against floating-point noise at stations.
+        out[name] = delta < -1e-6
     return out
+
+
+def lahiri_ayanamsa(dt: datetime) -> float:
+    """Lahiri ayanamsa (degrees) for a datetime.
+
+    The offset between the tropical and sidereal zero points. At J2000.0
+    it is ~23.87 deg and increases ~0.014 deg/year. Used to convert
+    tropical ecliptic longitudes to sidereal for Vedic nakshatra/yoga.
+    """
+    y = dt.year + (dt.month - 1) / 12.0 + (dt.day - 1) / 365.25
+    return (23.8665 + 0.013972 * (y - 2000.0)) % 360.0
+
+
+def sidereal_longitude(tropical_lon: float, dt: datetime) -> float:
+    """Convert a tropical ecliptic longitude to sidereal (Lahiri)."""
+    return (tropical_lon - lahiri_ayanamsa(dt)) % 360.0
 
 
 def declinations(dt: datetime) -> dict[str, float]:
@@ -140,21 +158,25 @@ def moon_elongation(dt: datetime) -> float:
 
 
 def moon_phase_name(elong: float) -> str:
-    """Name the Moon phase from its elongation (allows small sampling error)."""
+    """Name the Moon phase from its elongation.
+
+    Eight phases of 45 deg each, centred on the cardinal points:
+    0=New, 90=First Quarter, 180=Full, 270=Last Quarter.
+    """
     e = (elong + 360.0) % 360.0
-    if e < 6.5 or e >= 353.5:
+    if e < 22.5 or e >= 337.5:
         return "New Moon"
-    if e < 43.5:
+    if e < 67.5:
         return "Waxing Crescent"
-    if e < 56.5:
+    if e < 112.5:
         return "First Quarter"
-    if e < 123.5:
+    if e < 157.5:
         return "Waxing Gibbous"
-    if e < 173.5:
+    if e < 202.5:
         return "Full Moon"
-    if e < 253.5:
+    if e < 247.5:
         return "Waning Gibbous"
-    if e < 266.5:
+    if e < 292.5:
         return "Last Quarter"
     return "Waning Crescent"
 

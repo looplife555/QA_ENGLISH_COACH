@@ -76,7 +76,11 @@ def api_calendar(days: int = 60):
 @app.post("/api/upload")
 async def api_upload(file: UploadFile = File(...)):
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-    name = (file.filename or "upload.csv").replace(".csv", "").replace("/", "_")
+    # Strip any path components and reject traversal / control chars.
+    raw_name = os.path.basename(file.filename or "upload.csv")
+    name = raw_name.replace(".csv", "").replace(".", "_").replace("\\", "_").strip()
+    if not name or name in ("_", "..") or any(c in name for c in ("\x00",)):
+        return JSONResponse({"error": "Invalid filename"}, status_code=400)
     path = UPLOAD_DIR / f"{name}.csv"
     content = await file.read()
     path.write_bytes(content)
@@ -92,6 +96,7 @@ async def api_upload(file: UploadFile = File(...)):
 
 @app.get("/api/backtest")
 def api_backtest(dataset: str = "btc", fee: float = 10.0):
+    fee = max(0.0, min(10000.0, fee))
     if dataset in DATASETS or dataset in ("btc_live", "eth_live"):
         prices = get_dataset(dataset)
     elif dataset in _uploads:
@@ -172,6 +177,8 @@ def _live_prices(dataset: str, tf: str, days: int) -> list[dict]:
 @app.get("/api/direction")
 def api_direction(dataset: str = "btc_live", tf: str = "1d",
                   fee: float = 10.0, days: int = 120):
+    fee = max(0.0, min(10000.0, fee))
+    days = max(1, min(365, days))
     """Live consensus direction across all strategies.
 
     Runs every strategy on the latest bar of the chosen dataset /
@@ -426,7 +433,7 @@ async function init() {
   const c = await fetch("/api/calendar?days=60");
   const cal = await c.json();
   $("calendar").innerHTML = cal.events.map(e =>
-    `<div class="ev"><span class="d">${e.date}</span> ${e.detail}</div>`).join("") ||
+    `<div class="ev"><span class="d">${esc(e.date)}</span> ${esc(e.detail)}</div>`).join("") ||
     `<div class="muted">No events in the next 60 days.</div>`;
   loadPanchang();
   $("#dirTf").addEventListener("change", loadDirection);
@@ -444,12 +451,12 @@ async function loadPanchang() {
     if (!p.date) throw new Error("no panchang data");
     el.innerHTML =
       `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px 18px">` +
-      item("Date", p.date) + item("Tithi", p.tithi) +
-      item("Nakshatra", p.nakshatra + (p.nakshatra_pada ? ` (pada ${p.nakshatra_pada})` : "")) +
-      item("Yoga", p.yoga) + item("Karana", p.karana) + item("Vara", p.vara) +
-      item("Sunrise", p.sunrise) + item("Sunset", p.sunset) +
-      item("Rahu Kalam", p.rahu_kalam) + item("Yamagandam", p.yamagandam) +
-      item("Abhijit Muhurtam", p.abhijit_muhurtam) +
+      item("Date", p.date) + item("Tithi", esc(p.tithi)) +
+      item("Nakshatra", esc(p.nakshatra) + (p.nakshatra_pada ? ` (pada ${p.nakshatra_pada})` : "")) +
+      item("Yoga", esc(p.yoga)) + item("Karana", esc(p.karana)) + item("Vara", esc(p.vara)) +
+      item("Sunrise", esc(p.sunrise)) + item("Sunset", esc(p.sunset)) +
+      item("Rahu Kalam", esc(p.rahu_kalam)) + item("Yamagandam", esc(p.yamagandam)) +
+      item("Abhijit Muhurtam", esc(p.abhijit_muhurtam)) +
       item("Sun long.", p.sun_longitude != null ? p.sun_longitude + "°" : "—") +
       item("Moon long.", p.moon_longitude != null ? p.moon_longitude + "°" : "—") +
       `</div>`;
@@ -460,8 +467,8 @@ async function loadPanchang() {
   }
 }
 function item(label, value) {
-  return `<div><div class="muted" style="font-size:11.5px">${label}</div>` +
-         `<div style="font-weight:600">${value || "—"}</div></div>`;
+  return `<div><div class="muted" style="font-size:11.5px">${esc(label)}</div>` +
+         `<div style="font-weight:600">${esc(value) || "—"}</div></div>`;
 }
 
 async function run() {
@@ -495,7 +502,7 @@ function renderTables() {
                 {s: rep.combined, name: "combined"}];
   $("stratRows").innerHTML = rows.map(({s}) => `
     <tr class="row ${s.name === selected ? "sel" : ""}" data-name="${s.name}">
-      <td>${s.label}</td><td class="muted">${s.description}</td>
+      <td>${esc(s.label)}</td><td class="muted">${esc(s.description)}</td>
       <td class="${s.metrics.total_return_pct >= 0 ? "pos" : "neg"}">${fmtPct(s.metrics.total_return_pct)}</td>
       <td>${fmtPct(s.metrics.cagr_pct)}</td>
       <td class="neg">${s.metrics.max_drawdown_pct.toFixed(1)}%</td>
@@ -516,8 +523,8 @@ function renderSigs() {
   $("sigTitle").textContent = "Signals · " + s.label;
   const recent = s.signals.slice(-60).reverse();
   $("sigList").innerHTML = recent.length ? recent.map(sig => `
-    <div class="s"><span class="pill ${sig.action === "BUY" ? "bull" : sig.action === "SELL" ? "bear" : "neu"}">${sig.action}</span>
-    <span class="d">${sig.date}</span> · ${sig.reason}</div>`).join("")
+    <div class="s"><span class="pill ${sig.action === "BUY" ? "bull" : sig.action === "SELL" ? "bear" : "neu"}">${esc(sig.action)}</span>
+    <span class="d">${esc(sig.date)}</span> · ${esc(sig.reason)}</div>`).join("")
     : "<div class='muted'>No trade signals.</div>";
 }
 
@@ -647,6 +654,12 @@ async function loadDirection() {
   }
 }
 
+function esc(v) {
+  if (v === null || v === undefined) return "";
+  return String(v).replace(/&/g,"&amp;").replace(/</g,"&lt;")
+    .replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#39;");
+}
+
 function renderDirection(d) {
   const body = $("#dirBody");
   body.className = "";
@@ -657,22 +670,22 @@ function renderDirection(d) {
   const lp = d.live_panchang;
   const pcRows = pc.date ? `
     <div class="pc-grid">
-      <div><div class="k">Tithi</div><div class="v">${pc.tithi||"—"}</div></div>
-      <div><div class="k">Nakshatra</div><div class="v">${pc.nakshatra||"—"}${pc.nakshatra_pada?" (p"+pc.nakshatra_pada+")":""}</div></div>
-      <div><div class="k">Yoga</div><div class="v">${pc.yoga||"—"} ${pc.yoga_auspicious!==undefined?(pc.yoga_auspicious?"✓ auspicious":"✗ inauspicious"):""}</div></div>
-      <div><div class="k">Karana</div><div class="v">${pc.karana||"—"} ${pc.karana_favorable!==undefined?(pc.karana_favorable?"✓ trade-favourable":"✗ not favourable"):""}</div></div>
-      <div><div class="k">Vara</div><div class="v">${pc.vara||"—"}</div></div>
+      <div><div class="k">Tithi</div><div class="v">${esc(pc.tithi)||"—"}</div></div>
+      <div><div class="k">Nakshatra</div><div class="v">${esc(pc.nakshatra)||"—"}${pc.nakshatra_pada?" (p"+pc.nakshatra_pada+")":""}</div></div>
+      <div><div class="k">Yoga</div><div class="v">${esc(pc.yoga)||"—"} ${pc.yoga_auspicious!==undefined?(pc.yoga_auspicious?"✓ auspicious":"✗ inauspicious"):""}</div></div>
+      <div><div class="k">Karana</div><div class="v">${esc(pc.karana)||"—"} ${pc.karana_favorable!==undefined?(pc.karana_favorable?"✓ trade-favourable":"✗ not favourable"):""}</div></div>
+      <div><div class="k">Vara</div><div class="v">${esc(pc.vara)||"—"}</div></div>
     </div>` : "";
   const mh = d.muhurta;
   const mhRows = mh && mh.rahu_kalam ? `
     <div class="pc-grid" style="margin-top:10px">
-      <div><div class="k">Sunrise</div><div class="v">${mh.sunrise||"—"}</div></div>
-      <div><div class="k">Sunset</div><div class="v">${mh.sunset||"—"}</div></div>
-      <div><div class="k">Abhijit ✓</div><div class="v pos">${mh.abhijit?mh.abhijit.start+"–"+mh.abhijit.end:"—"}</div></div>
-      <div><div class="k">Rahu Kalam ✗</div><div class="v neg">${mh.rahu_kalam?mh.rahu_kalam.start+"–"+mh.rahu_kalam.end:"—"}</div></div>
-      <div><div class="k">Yamaganda ✗</div><div class="v neg">${mh.yamagandam?mh.yamagandam.start+"–"+mh.yamagandam.end:"—"}</div></div>
+      <div><div class="k">Sunrise</div><div class="v">${esc(mh.sunrise)||"—"}</div></div>
+      <div><div class="k">Sunset</div><div class="v">${esc(mh.sunset)||"—"}</div></div>
+      <div><div class="k">Abhijit ✓</div><div class="v pos">${esc(mh.abhijit?mh.abhijit.start+"–"+mh.abhijit.end:"—"}</div></div>
+      <div><div class="k">Rahu Kalam ✗</div><div class="v neg">${esc(mh.rahu_kalam?mh.rahu_kalam.start+"–"+mh.rahu_kalam.end:"—"}</div></div>
+      <div><div class="k">Yamaganda ✗</div><div class="v neg">${esc(mh.yamagandam?mh.yamagandam.start+"–"+mh.yamagandam.end:"—"}</div></div>
     </div>` : "";
-  const liveNote = lp && lp.yoga ? `<div class="muted" style="margin-top:8px;font-size:12px">Live API cross-check: ${lp.tithi||"—"} · ${lp.yoga||"—"} · ${lp.karana||"—"}</div>` : "";
+  const liveNote = lp && lp.yoga ? `<div class="muted" style="margin-top:8px;font-size:12px">Live API cross-check: ${esc(lp.tithi)||"—"} · ${esc(lp.yoga)||"—"} · ${esc(lp.karana)||"—"}</div>` : "";
   body.innerHTML = `
     <div class="dir-hero">
       <div class="dir-bullet ${cls}">${emoji} ${dir}</div>
@@ -691,10 +704,10 @@ function renderDirection(d) {
   $("#liveSignals").innerHTML = d.signals.map(s => {
     const pc = s.action === "BUY" ? "buy" : s.action === "SELL" ? "sell" : "hold";
     return `<tr>
-      <td>${s.label}${s.intraday?' <span class="muted" style="font-size:11px">⚡</span>':''}</td>
+      <td>${esc(s.label)}${s.intraday?' <span class="muted" style="font-size:11px">⚡</span>':''}</td>
       <td><span class="pill-sm ${pc}">${s.action}</span></td>
       <td>${s.confidence.toFixed(2)}</td>
-      <td class="reason">${s.reason||"—"}</td>
+      <td class="reason">${esc(s.reason)||"—"}</td>
     </tr>`;
   }).join("");
   $("#liveCounts").textContent = `${d.counts.buy} buy · ${d.counts.sell} sell · ${d.counts.hold} hold of ${d.strategies_total} strategies`;

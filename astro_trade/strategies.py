@@ -93,6 +93,19 @@ class Strategy:
     def reset(self) -> None:
         self.state = {}
 
+    def _ensure_entry(self, desired_long: bool, reason: str,
+                      confidence: float = 0.5) -> Signal | None:
+        """On the very first call, if the desired state is long but no BUY
+        has been issued yet, emit a BUY so the engine establishes the
+        position. The engine starts in cash, so transition-only strategies
+        would otherwise stay flat forever when their desired state is
+        already long at start. Returns the Signal to use, or None."""
+        if "_initialized" not in self.state:
+            self.state["_initialized"] = True
+            if desired_long:
+                return Signal(Action.BUY, confidence, reason + " (initial entry)")
+        return None
+
     def on_day(self, day: AstroDay, price: float, history: list[float] | None = None) -> Signal:  # pragma: no cover
         raise NotImplementedError
 
@@ -137,6 +150,9 @@ class MoonPhaseMomentumStrategy(Strategy):
         in_band = self.LOW <= e <= self.HIGH
         prev = self.state.get("in_band")
         self.state["in_band"] = in_band
+        init = self._ensure_entry(in_band, "Waxing growth arc")
+        if init is not None:
+            return init
         if in_band and prev is False:
             return Signal(Action.BUY, 0.6, "Entered waxing growth arc (45-135°)",
                           {"elongation": round(e, 1)})
@@ -167,6 +183,9 @@ class MercuryRetrogradeStrategy(Strategy):
         # Secondary caution: Venus or Mars retrograde while long.
         caution = day.retrogrades["Venus"] or day.retrogrades["Mars"]
 
+        init = self._ensure_entry(not merc, "Mercury direct - risk-on")
+        if init is not None:
+            return init
         if merc and not prev:
             self.state["flat"] = True
             return Signal(Action.SELL, 0.72, "Mercury turned retrograde - risk-off",
@@ -208,6 +227,9 @@ class JupiterSaturnCycleStrategy(Strategy):
         bullish = js.kind in self.EXPAND
         prev = self.state.get("bullish")
         self.state["bullish"] = bullish
+        init = self._ensure_entry(bullish, "Jupiter-Saturn expansion bias")
+        if init is not None:
+            return init
         if bullish and prev is False:
             return Signal(Action.BUY, 0.65,
                           f"Jupiter {js.kind} Saturn ({js.separation:.1f}°) - expansion bias",
@@ -252,6 +274,9 @@ class TransitAspectStrategy(Strategy):
                     hits.append(f"{planet} {kind} natal {natal_planet}")
         long_now = self.state.get("long", False)
         self.state["bull"], self.state["bear"] = bull, bear
+        init = self._ensure_entry(bool(bull) and not bear, "Bullish transits dominant")
+        if init is not None:
+            return init
         if bull and not bear and not long_now:
             self.state["long"] = True
             return Signal(Action.BUY, min(0.6 + 0.1 * bull, 0.9), "Bullish transits: " + "; ".join(hits))
@@ -276,6 +301,9 @@ class EclipseReversalStrategy(Strategy):
         was_eclipse = self.state.get("prev_eclipse", False)
         self.state["prev_eclipse"] = day.is_eclipse
         flat = self.state.get("flat", False)
+        init = self._ensure_entry(not day.is_eclipse, "No eclipse - in-market")
+        if init is not None:
+            return init
         if day.is_eclipse and not flat:
             self.state["flat"] = True
             return Signal(Action.SELL, 0.75, "Eclipse window - flatten before reversal")
@@ -444,6 +472,11 @@ class HybridStrategy(Strategy):
         t_buy, t_sell = t.action == Action.BUY, t.action == Action.SELL
         detail = {"astro": a.reason, "indicator": t.reason}
 
+        desired_long = (a_buy and not t_sell) if self.entry_mode == "astro_lead" \
+            else (a_buy and t_buy)
+        init = self._ensure_entry(desired_long, "Hybrid entry conditions met")
+        if init is not None:
+            return init
         if position:
             if a_sell or t_sell:
                 self.state["long"] = False
@@ -481,6 +514,11 @@ class AstroTrendOnlyStrategy(Strategy):
         self.state.setdefault("trend", []).append(self._day_trend(day))
         self.state["trend"] = self.state["trend"][-self.WINDOW:]
         window = self.state["trend"]
+        init = self._ensure_entry(
+            len(window) == self.WINDOW and all(t == 1 for t in window),
+            "Astro trend bullish")
+        if init is not None:
+            return init
         if len(window) == self.WINDOW and all(t == 1 for t in window):
             return Signal(Action.BUY, 0.6, "Astro trend window bullish")
         if len(window) == self.WINDOW and all(t == -1 for t in window):
@@ -662,6 +700,10 @@ class PanchangMuhurtaStrategy(Strategy):
         long = self.state.get("long", False)
         self.state["panchang"] = pc
 
+        init = self._ensure_entry(pc.yoga_auspicious and pc.karana_favorable,
+                                  "Auspicious muhurta")
+        if init is not None:
+            return init
         if long:
             if not pc.yoga_auspicious:
                 self.state["long"] = False
@@ -720,6 +762,10 @@ class PanchangTithiyaStrategy(Strategy):
         long = self.state.get("long", False)
         self.state["tithi"] = pc.tithi
 
+        init = self._ensure_entry(pc.is_new_moon or pc.tithi_phase == "Shukla",
+                                  "Shukla/Amavasya accumulation")
+        if init is not None:
+            return init
         if pc.is_new_moon:
             self.state["long"] = True
             return Signal(Action.BUY, 0.65,
@@ -775,6 +821,10 @@ class PanchangNakshatraYogaStrategy(Strategy):
         self.state["yoga"] = pc.yoga
         long = self.state.get("long", False)
 
+        init = self._ensure_entry(not blocked and pc.yoga_auspicious,
+                                  "Nakshatra clear + yoga auspicious")
+        if init is not None:
+            return init
         if long:
             if blocked:
                 self.state["long"] = False
@@ -832,6 +882,9 @@ class PanchangKaranaTrendStrategy(Strategy):
         constructive = pc.karana in self.CONSTRUCTIVE
         self.state["karana"] = pc.karana
 
+        init = self._ensure_entry(constructive, "Karana constructive")
+        if init is not None:
+            return init
         if long and not constructive:
             self.state["long"] = False
             return Signal(Action.SELL, 0.55,
@@ -898,6 +951,9 @@ class PanchangRiktaGateStrategy(Strategy):
         long = self.state.get("long", False)
         self.state["tithi_gana"] = pc.tithi_gana
         self.state["yoga"] = pc.yoga
+        init = self._ensure_entry(not blocked, "Panchang clear")
+        if init is not None:
+            return init
         if blocked and long:
             self.state["long"] = False
             why = "Rikta tithi" if pc.is_rikta else ("Amavasya" if pc.is_new_moon else pc.yoga + " yoga")
@@ -938,6 +994,11 @@ class PanchangTithiyaGanaStrategy(Strategy):
         self.state["gana"] = pc.tithi_gana
         self.state["score"] = pc.tithi_favorable_score
 
+        init = self._ensure_entry(not pc.is_new_moon and not pc.is_rikta
+                                  and pc.tithi_gana != "Purna",
+                                  "Constructive tithi gana")
+        if init is not None:
+            return init
         if pc.is_new_moon:
             self.state["long"] = False
             return Signal(Action.HOLD, 0.0, "Amavasya - avoid entry", self._detail(pc))
@@ -1195,6 +1256,9 @@ class PanchangChoghadiyaStrategy(Strategy):
         self.state["quality"] = quality
         good = quality in CHOGHADIYA_GOOD
         long = self.state.get("long", False)
+        init = self._ensure_entry(good, "Good choghadiya hora")
+        if init is not None:
+            return init
         if good:
             self.state["long"] = True
             if long:
@@ -1261,6 +1325,10 @@ class AstroTrendMAStrategy(Strategy):
         position = self.state.get("long", False)
         self.state["astro"], self.state["cross"] = astro, cross
 
+        init = self._ensure_entry(astro == "buy" and cross == "above",
+                                  "Astro buy + MA above")
+        if init is not None:
+            return init
         if not position and astro == "buy" and cross == "above":
             self.state["long"] = True
             return Signal(Action.BUY, 0.75, "Bull astro trend + fast MA crossed above slow MA")
@@ -1360,6 +1428,10 @@ class MoontraderScoreStrategy(Strategy):
         long_now = self.state.get("long", False)
         self.state["score"] = round(score, 1)
 
+        init = self._ensure_entry(score >= 60 and not in_ingress,
+                                  f"Score {score:.0f} >= 60")
+        if init is not None:
+            return init
         if score >= 60 and not long_now and not in_ingress:
             self.state["long"] = True
             return Signal(Action.BUY, round(score / 100, 2), f"Score {score:.0f} >= 60: buy")
@@ -1495,6 +1567,10 @@ class VedicNakshatraStrategy(Strategy):
         near_moon = day.is_new_moon or day.is_full_moon or day.is_eclipse
         flat = self.state.get("flat", False)
         self.state["nakshatra"], self.state["blocked"] = nak, blocked
+        init = self._ensure_entry(not blocked and not near_moon,
+                                  "Clear nakshatra window")
+        if init is not None:
+            return init
         if (blocked or near_moon) and not flat:
             self.state["flat"] = True
             why = "blocked nakshatra" if blocked else "lunar volatility window (new/full Moon)"
