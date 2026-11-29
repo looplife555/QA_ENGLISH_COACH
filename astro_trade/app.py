@@ -20,7 +20,8 @@ from .data import DATASETS, get_dataset, load_csv, synthetic_series, synthetic_s
 from .engine import run_backtest, live_direction
 from .ephemeris import compute_day, next_events
 from .live import (fetch_panchang, panchang_summary, live_dataset_choices,
-                   fetch_live_series, fetch_binance_klines, LIVE_COINS)
+                   fetch_live_series, fetch_binance_klines, LIVE_COINS,
+                   fetch_historical_series)
 from .panchang import muhurta_timings
 from .strategies import default_strategies
 
@@ -95,17 +96,46 @@ async def api_upload(file: UploadFile = File(...)):
 
 
 @app.get("/api/backtest")
-def api_backtest(dataset: str = "btc", fee: float = 10.0):
+def api_backtest(dataset: str = "btc", fee: float = 10.0,
+                 mode: str = "live", tf: str = "1d",
+                 start: str | None = None, end: str | None = None):
+    """Run a backtest. mode='live' fetches current data; mode='historical'
+    fetches a date range. tf can be 5m/15m/30m/1h/4h/1d."""
     fee = max(0.0, min(10000.0, fee))
-    if dataset in DATASETS or dataset in LIVE_COINS:
-        if dataset in DATASETS:
-            prices = get_dataset(dataset)
+    if tf not in TIMEFRAMES:
+        return JSONResponse({"error": f"Unknown timeframe {tf!r}"}, status_code=400)
+    if mode == "historical":
+        if dataset in LIVE_COINS:
+            try:
+                start_dt = (datetime.fromisoformat(start) if start
+                            else datetime.now(timezone.utc) - timedelta(days=90))
+                end_dt = (datetime.fromisoformat(end) if end
+                          else datetime.now(timezone.utc))
+            except ValueError:
+                return JSONResponse({"error": "Bad date format, use ISO (YYYY-MM-DD)"}, status_code=400)
+            prices = fetch_historical_series(dataset, tf, start_dt, end_dt)
+        elif dataset in DATASETS:
+            cfg = DATASETS[dataset]
+            prices = synthetic_series_tf(tf, days=cfg.get("days", 1460),
+                                         start_price=cfg["start_price"],
+                                         vol_annual=cfg["vol"], seed=cfg["seed"])
+        elif dataset in _uploads:
+            prices = _uploads[dataset]
         else:
-            prices = fetch_live_series(dataset, tf="1d", days=365)
-    elif dataset in _uploads:
-        prices = _uploads[dataset]
-    else:
-        return JSONResponse({"error": f"Unknown dataset {dataset!r}"}, status_code=400)
+            return JSONResponse({"error": f"Unknown dataset {dataset!r}"}, status_code=400)
+    else:  # live mode
+        if dataset in DATASETS or dataset in LIVE_COINS:
+            if dataset in DATASETS:
+                cfg = DATASETS[dataset]
+                prices = synthetic_series_tf(tf, days=cfg.get("days", 1460),
+                                             start_price=cfg["start_price"],
+                                             vol_annual=cfg["vol"], seed=cfg["seed"])
+            else:
+                prices = fetch_live_series(dataset, tf=tf, days=365)
+        elif dataset in _uploads:
+            prices = _uploads[dataset]
+        else:
+            return JSONResponse({"error": f"Unknown dataset {dataset!r}"}, status_code=400)
 
     # Fresh strategies for every run (they are stateful).
     strategies = default_strategies()
@@ -195,7 +225,7 @@ def api_direction(dataset: str = "btc_live", tf: str = "1d",
         return JSONResponse({"error": f"Unknown timeframe {tf!r}"}, status_code=400)
     # Keep within Binance's 1000-kline cap while leaving enough history
     # for the indicator strategies (MAs use ~60 bars).
-    cap = {"1d": 365, "4h": 180, "1h": 42}
+    cap = {"1d": 365, "4h": 180, "1h": 42, "30m": 30, "15m": 20, "5m": 10}
     eff_days = min(days, cap.get(tf, 120))
     prices = _live_prices(dataset, tf, eff_days)
     if not prices:
@@ -318,9 +348,29 @@ backtests on synthetic or user-supplied data.</div>
 <main>
   <div class="panel">
     <div class="controls">
+      <label class="ctl">Mode
+        <select id="mode">
+          <option value="live">Live (current data)</option>
+          <option value="historical">Historical (date range)</option>
+        </select>
+      </label>
       <label class="ctl">Dataset
         <select id="dataset"></select>
       </label>
+      <label class="ctl">Timeframe
+        <select id="tf">
+          <option value="5m">5-minute</option>
+          <option value="15m">15-minute</option>
+          <option value="30m">30-minute</option>
+          <option value="1h">Hourly</option>
+          <option value="4h">4-hour</option>
+          <option value="1d" selected>Daily</option>
+        </select>
+      </label>
+      <label class="ctl" id="startDateWrap" style="display:none">Start
+        <input id="startDate" type="date"></label>
+      <label class="ctl" id="endDateWrap" style="display:none">End
+        <input id="endDate" type="date"></label>
       <label class="ctl">Fee (bps) <input id="fee" type="number" value="10" min="0" max="200"></label>
       <button id="run">Run backtest</button>
       <span id="status" class="muted"></span>
@@ -343,9 +393,12 @@ backtests on synthetic or user-supplied data.</div>
       <div class="controls">
         <label class="ctl">TF
           <select id="dirTf">
-            <option value="1d">Daily</option>
-            <option value="4h">4-hour</option>
+            <option value="5m">5-minute</option>
+            <option value="15m">15-minute</option>
+            <option value="30m">30-minute</option>
             <option value="1h">Hourly</option>
+            <option value="4h">4-hour</option>
+            <option value="1d" selected>Daily</option>
           </select>
         </label>
         <button id="dirRefresh">Refresh direction</button>
@@ -432,6 +485,8 @@ async function init() {
   $("view").addEventListener("change", draw);
   $("showRetro").addEventListener("change", draw);
   $("showPhases").addEventListener("change", draw);
+  $("mode").addEventListener("change", toggleMode);
+  toggleMode();
   await run();
   const c = await fetch("/api/calendar?days=60");
   const cal = await c.json();
@@ -474,11 +529,40 @@ function item(label, value) {
          `<div style="font-weight:600">${esc(value) || "—"}</div></div>`;
 }
 
+function toggleMode() {
+  const historical = $("mode").value === "historical";
+  $("startDateWrap").style.display = historical ? "flex" : "none";
+  $("endDateWrap").style.display = historical ? "flex" : "none";
+  if (historical) {
+    if (!$("startDate").value) {
+      const d = new Date(); d.setDate(d.getDate() - 90);
+      $("startDate").value = d.toISOString().slice(0, 10);
+    }
+    if (!$("endDate").value) {
+      $("endDate").value = new Date().toISOString().slice(0, 10);
+    }
+  }
+}
+
 async function run() {
   $("status").textContent = "running backtest…";
   $("run").disabled = true;
   try {
-    const r = await fetch(`/api/backtest?dataset=${encodeURIComponent($("dataset").value)}&fee=${$("fee").value}`);
+    const mode = $("mode").value;
+    const tf = $("tf").value;
+    const params = new URLSearchParams({
+      dataset: $("dataset").value,
+      fee: $("fee").value,
+      mode: mode,
+      tf: tf,
+    });
+    if (mode === "historical") {
+      const sv = $("startDate").value;
+      const ev = $("endDate").value;
+      if (sv) params.set("start", sv + "T00:00:00");
+      if (ev) params.set("end", ev + "T23:59:59");
+    }
+    const r = await fetch(`/api/backtest?${params.toString()}`);
     const d = await r.json();
     if (d.error) throw new Error(d.error);
     DATA = d;
