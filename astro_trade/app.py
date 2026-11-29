@@ -385,10 +385,13 @@ def api_live_session(dataset: str = "btc", tf: str = "1h",
     buy_score = 0.0
     sell_score = 0.0
     for strat in sess["strategies"]:
-        # Use full snapshot for day-driven, moon-only for intraday.
-        snap = full_day
-        if strat.intraday:
+        # Use full snapshot for day-driven strategies and for intraday
+        # strategies that need the full ephemeris (full_ephemeris=True).
+        # Other intraday strategies get the lightweight Moon-only snapshot.
+        if strat.intraday and not strat.full_ephemeris:
             snap = compute_moon_day(last_dt)
+        else:
+            snap = full_day
         sig = strat.on_day(snap, tick_price, sess["history_closes"])
         action = "BUY" if sig.action == Action.BUY else (
             "SELL" if sig.action == Action.SELL else "HOLD")
