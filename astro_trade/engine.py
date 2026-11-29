@@ -452,9 +452,21 @@ def live_direction(
     else:
         direction = "HOLD"
 
-    # Confidence: net vote strength relative to the total confidence cast.
+    # Confidence: combines the confidence-weighted net vote with the
+    # raw count of strategies agreeing with the direction. This prevents
+    # a 100% confidence when a small number of high-confidence strategies
+    # outweigh many zero-confidence strategies on the opposite side.
     total_conf = buy_score + sell_score
-    confidence = round(abs(net) / total_conf, 3) if total_conf > 0 else 0.0
+    total_strategies = n_buy + n_sell
+    if direction == "BUY":
+        n_agree = n_buy
+    elif direction == "SELL":
+        n_agree = n_sell
+    else:
+        n_agree = 0
+    conf_ratio = abs(net) / total_conf if total_conf > 0 else 0.0
+    count_ratio = n_agree / total_strategies if total_strategies > 0 else 0.0
+    confidence = round(conf_ratio * count_ratio, 3)
 
     # Today's panchang (local, from ephemeris) - the drivers of the
     # panchang-based strategies, shown next to the direction bullet.
