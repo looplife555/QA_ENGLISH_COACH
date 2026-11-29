@@ -1329,9 +1329,19 @@ class AstroTrendMAStrategy(Strategy):
                                   "Astro buy + MA above")
         if init is not None:
             return init
-        if not position and astro == "buy" and cross == "above":
+        # Decoupled entry: bullish astro trend OR bullish MA cross is enough
+        # to go long.  Requiring both on the same bar makes the strategy
+        # almost never fire because the 2-day bullish window and the SMA
+        # cross rarely coincide.
+        if not position and (astro == "buy" or cross == "above"):
             self.state["long"] = True
-            return Signal(Action.BUY, 0.75, "Bull astro trend + fast MA crossed above slow MA")
+            if astro == "buy" and cross == "above":
+                reason = "Bull astro trend + fast MA crossed above slow MA"
+            elif astro == "buy":
+                reason = "Bull astro trend"
+            else:
+                reason = "Fast MA crossed above slow MA"
+            return Signal(Action.BUY, 0.7, reason)
         if position and cross == "below":
             self.state["long"] = False
             return Signal(Action.SELL, 0.7, "MA crossover reversal - exit (Jesse exit_on_reversal)")
@@ -1524,10 +1534,23 @@ class GannPlanetaryLevelStrategy(Strategy):
     description = "Price-longitude ratio levels; long above Jupiter level, out below."
 
     def on_day(self, day: AstroDay, price: float, history: list[float] | None = None) -> Signal:
+        # Gann levels are computed as ratio * planet_longitude.  The ratio
+        # (price per degree of longitude) is calibrated on the first bar so
+        # the Sun's level tracks the starting price.  Longitude is a 0-360
+        # value, so ratio = price / sun_lon can be enormous when sun_lon is
+        # small.  We instead normalise by the Sun's longitude directly so the
+        # Jupiter level stays in a plausible price band: Jupiter's longitude
+        # is ~12 deg on average, giving a level near price when ratio ≈ price.
         if "ratio" not in self.state:
-            sun_lon = day.longitudes["Sun"]
+            sun_lon = max(day.longitudes["Sun"], 1.0)
             self.state["ratio"] = price / sun_lon
-            self.state["prev_above"] = price > self.state["ratio"] * day.longitudes["Jupiter"]
+            jup = self.state["ratio"] * day.longitudes["Jupiter"]
+            self.state["prev_above"] = price > jup
+            # If we're already above the Jupiter level on day 1, establish
+            # the position so the strategy can trade from the start.
+            init = self._ensure_entry(price > jup, "Gann initial entry above Jupiter level", 0.5)
+            if init is not None:
+                return init
             return Signal(Action.HOLD, 0.0, "Calibrating Gann price-per-degree ratio")
         ratio = self.state["ratio"]
         jup = ratio * day.longitudes["Jupiter"]
@@ -1630,7 +1653,12 @@ class SunIngressSeasonStrategy(Strategy):
         if prev_season and near_libra:
             self.state["long"] = False
             return Signal(Action.SELL, 0.65, "Sun ingress into Libra - season closes")
+        # If the backtest starts mid-season (Sun already between 0 and 180),
+        # establish the position so the strategy can trade.
         if not long_now and season:
+            init = self._ensure_entry(True, "Expansion season active - initial entry", 0.5)
+            if init is not None:
+                return init
             return Signal(Action.HOLD, 0.0, "Expansion season (pre-entry transition pending)")
         return Signal(Action.HOLD, 0.0, "Outside seasonal ingress transitions")
 
