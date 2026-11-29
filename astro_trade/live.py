@@ -99,6 +99,9 @@ def _bars_per_day(tf: str) -> int:
 
 # Bybit public market data.
 BYBIT_BASE = "https://api.bybit.com/v5/market/kline"
+BYBIT_V5_BASE = "https://api.bybit.com"
+COINBASE_SPOT_BASE = "https://api.exchange.coinbase.com/spot"
+KRAKEN_TICKER_BASE = "https://api.kraken.com/0/public/Ticker"
 
 # Maps AstroTrade timeframe keys to Bybit kline intervals.
 BYBIT_INTERVALS = {"5m": "5", "15m": "15", "30m": "30", "1h": "60", "4h": "240", "1d": "D"}
@@ -730,6 +733,99 @@ def fetch_live_series(dataset_id: str, tf: str = "1d",
     return synthetic_series_tf(
         tf, days=days, start_price=coin["default_price"],
         vol_annual=0.70, seed=seed)
+
+
+# ---------------------------------------------------------------------------
+# Live ticker price (real-time, not closed candle)
+# ---------------------------------------------------------------------------
+def fetch_live_price(dataset_id: str) -> tuple[float, str] | None:
+    """Fetch the *current* ticker price for a live dataset.
+
+    Unlike the kline fetchers (which return closed candles only), this
+    hits the lightweight ticker endpoints that return the real-time
+    last-traded price. Tries Binance -> CoinGecko -> OKX -> Bybit ->
+    Coinbase -> Kraken. Returns (price, source_name) or None.
+    """
+    coin = LIVE_COINS.get(dataset_id)
+    if coin is None:
+        return None
+
+    # 1. Binance ticker (fastest, no key needed)
+    try:
+        url = f"{BINANCE_BASE}/api/v3/ticker/price?symbol={coin['symbol']}"
+        raw = _get_json(url, timeout=8.0)
+        if isinstance(raw, dict):
+            p = raw.get("price")
+            if p:
+                return float(p), "Binance"
+    except (ValueError, TypeError):
+        pass
+
+    # 2. CoinGecko simple price
+    try:
+        url = (f"{COINGECKO_BASE}/simple/price?ids={coin['coingecko_id']}"
+               f"&vs_currencies=usd")
+        raw = _get_json(url, timeout=8.0)
+        if isinstance(raw, dict):
+            p = raw.get(coin['coingecko_id'], {}).get("usd")
+            if p:
+                return float(p), "CoinGecko"
+    except (ValueError, TypeError):
+        pass
+
+    # 3. OKX ticker
+    try:
+        url = (f"{OKX_BASE}/market/ticker?instId="
+               f"{coin['okx_symbol']}-USDT")
+        raw = _get_json(url, timeout=8.0)
+        if isinstance(raw, dict):
+            data = raw.get("data", [{}])
+            p = data[0].get("last")
+            if p:
+                return float(p), "OKX"
+    except (ValueError, IndexError, TypeError):
+        pass
+
+    # 4. Bybit ticker
+    try:
+        url = (f"{BYBIT_V5_BASE}/v5/market/tickers?category=spot"
+               f"&symbol={coin['bybit']}")
+        raw = _get_json(url, timeout=8.0)
+        if isinstance(raw, dict):
+            data = raw.get("result", {}).get("list", [])
+            if data:
+                p = data[0].get("lastPrice")
+                if p:
+                    return float(p), "Bybit"
+    except (ValueError, IndexError, TypeError):
+        pass
+
+    # 5. Coinbase spot price
+    try:
+        url = f"{COINBASE_SPOT_BASE}/{coin['coinbase']}"
+        raw = _get_json(url, timeout=8.0)
+        if isinstance(raw, dict):
+            p = raw.get("data", {}).get("amount")
+            if p:
+                return float(p), "Coinbase"
+    except (ValueError, TypeError):
+        pass
+
+    # 6. Kraken ticker
+    try:
+        url = f"{KRAKEN_TICKER_BASE}?pair={coin['kraken']}"
+        raw = _get_json(url, timeout=8.0)
+        if isinstance(raw, dict) and "result" in raw:
+            data = raw["result"]
+            if data:
+                key = list(data.keys())[0]
+                p = data[key].get("c", [None, None])[0]
+                if p:
+                    return float(p), "Kraken"
+    except (ValueError, IndexError, TypeError):
+        pass
+
+    return None
 
 
 # ---------------------------------------------------------------------------
