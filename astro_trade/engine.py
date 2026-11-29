@@ -33,7 +33,9 @@ class Trade:
     def to_dict(self) -> dict:
         return {
             "entry_date": self.entry_date.date().isoformat(),
+            "entry_timestamp": self.entry_date.isoformat(),
             "exit_date": self.exit_date.date().isoformat() if self.exit_date else None,
+            "exit_timestamp": self.exit_date.isoformat() if self.exit_date else None,
             "entry_price": self.entry_price,
             "exit_price": self.exit_price,
             "return_pct": round(self.return_pct, 2) if self.return_pct is not None else None,
