@@ -31,7 +31,7 @@ from .ephemeris import (
     in_cardinal_window,
     nakshatra_of,
 )
-from .indicators import ema, fib_levels, rsi, sma, swing_high_low
+from .indicators import ema, fib_levels, rsi, sma, swing_high_low, vwap as vwap_indicator
 from .gann import (
     gann_angle_of, gann_level, gann_levels, gann_fan, gann_hexagon_levels,
     gann_time_cycles, gann_time_projections, find_gann_pivot,
@@ -75,6 +75,10 @@ class Signal:
     confidence: float  # 0..1
     reason: str
     detail: dict = field(default_factory=dict)
+    # Optional take-profit and stop-loss prices. When provided, the engine
+    # uses these directly instead of (or in addition to) the StopLossManager.
+    tp_price: float | None = None
+    sl_price: float | None = None
 
 
 class Strategy:
@@ -100,6 +104,13 @@ class Strategy:
 
     def reset(self) -> None:
         self.state = {}
+
+    def notify_exit(self, exit_type: str) -> None:
+        """Called by the engine when a position is closed by TP, SL, or
+        end-of-data. Default implementation does nothing; strategies that
+        track their own position state (e.g. AlphaStrategy) override this
+        to reset their flag."""
+        pass
 
     def _ensure_entry(self, desired_long: bool, reason: str,
                       confidence: float = 0.5) -> Signal | None:
@@ -2466,10 +2477,269 @@ class JupiterSaturnConjunctionStrategy(Strategy):
                       {"aspect": js.kind, "separation": round(js.separation, 1)})
 
 
+
+# ---------------------------------------------------------------------------
+# Alpha Strategy — meta-strategy combining all strategies
+# ---------------------------------------------------------------------------
+class AlphaStrategy(Strategy):
+    """Alpha: a meta-strategy that aggregates all strategies into a single
+    consensus signal with explicit Entry, Exit, Take-Profit (TP), and
+    Stop-Loss (SL) levels.
+
+    How it works:
+    - At each bar, it evaluates ALL strategies in the lineup (fresh clones
+      with reset state) and collects their individual signals.
+    - It computes a net bullish score: sum of BUY confidences minus sum
+      of SELL confidences across all strategies.
+    - It tracks the z-score of the score — how many standard deviations
+      the current score is from its rolling mean.
+
+    Entry:
+    - When the z-score exceeds ENTRY_Z (strong consensus surge toward
+      buying) AND price is above its EMA(trend_n) (trend confirmation,
+      avoiding buying in a downtrend).
+
+    Exits:
+    - Take-Profit: when price reaches TP = entry + TP_ATR_MULT × ATR.
+    - Stop-Loss: when price reaches SL = entry - SL_ATR_MULT × ATR.
+    - Strategy exit: when the z-score drops below EXIT_Z (consensus
+      shifts bearish), indicating the surge has faded.
+
+    TP / SL:
+    - Both are passed explicitly via Signal.tp_price / Signal.sl_price.
+    - ATR is computed from the close history; VWAP is used as the base
+      price for all calculations.
+
+    Risk/reward: TP_ATR_MULT / SL_ATR_MULT = 1.5:1.
+
+    The Alpha strategy uses VWAP for all price-level calculations since
+    VWAP is the canonical Gann price input.
+    """
+
+    name = "alpha"
+    label = "Alpha (All Strategies)"
+    description = "Meta-strategy: consensus z-score of all strategies with trend filter, explicit TP/SL."
+
+    # Z-score thresholds for entry and exit.
+    ENTRY_Z = 1.5
+    EXIT_Z = -1.0
+
+    # Rolling window for z-score calculation (in bars).
+    Z_WINDOW = 100
+
+    # Trend filter EMA period.
+    TREND_N = 20
+
+    # TP/SL as a fraction of ATR.
+    TP_ATR_MULT = 1.5
+    SL_ATR_MULT = 1.0
+
+    # Minimum number of agreeing strategies to take a signal.
+    MIN_AGREE = 3
+
+    intraday = True
+    full_ephemeris = True
+
+    EXCLUDE = {"alpha", "combined"}
+
+    def __init__(self, strategies: list[Strategy] | None = None) -> None:
+        super().__init__()
+        self._sub_strategies = strategies
+        self._clones: list[Strategy] | None = None
+
+    def _get_sub_strategies(self) -> list[Strategy]:
+        if self._sub_strategies is not None:
+            return self._sub_strategies
+        from .strategies import default_strategies
+        self._sub_strategies = [
+            s for s in default_strategies()
+            if s.name not in self.EXCLUDE
+        ]
+        return self._sub_strategies
+
+    def _ensure_clones(self) -> list[Strategy]:
+        if self._clones is None:
+            import copy
+            self._clones = []
+            for s in self._get_sub_strategies():
+                c = copy.deepcopy(s)
+                c.reset()
+                self._clones.append(c)
+        return self._clones
+
+    @staticmethod
+    def _atr(values: list[float], period: int = 14) -> float:
+        if len(values) < period + 1:
+            return 0.0
+        trs = [abs(values[i] - values[i - 1]) for i in range(1, len(values))]
+        return sum(trs[-period:]) / len(trs[-period:])
+
+    @staticmethod
+    def _ema(values: list[float], period: int) -> float | None:
+        if len(values) < period:
+            return None
+        k = 2.0 / (period + 1)
+        ema = sum(values[:period]) / period
+        for v in values[period:]:
+            ema = v * k + ema * (1 - k)
+        return ema
+
+    def notify_exit(self, exit_type: str) -> None:
+        """Reset the long flag when the engine closes a position via TP/SL."""
+        self.state["long"] = False
+
+    def on_day(self, day: AstroDay, price: float, history: list[float] | None = None,
+               vwap: float | None = None, vwap_history: list[float] | None = None) -> Signal:
+        history = history or []
+        vwap_history = vwap_history or []
+        gann_price = vwap if vwap is not None else price
+
+        # --- Evaluate all sub-strategies (with fresh state) ----------------
+        clones = self._ensure_clones()
+        for c in clones:
+            c.reset()
+
+        bull_score = 0.0
+        sell_score = 0.0
+        buy_count = 0
+        sell_count = 0
+        hold_count = 0
+
+        for s in clones:
+            if _accepts_vwap_static(s):
+                sig = s.on_day(day, price, history, vwap=gann_price,
+                                vwap_history=vwap_history)
+            else:
+                sig = s.on_day(day, price, history)
+
+            if sig.action == Action.BUY:
+                bull_score += sig.confidence
+                buy_count += 1
+            elif sig.action == Action.SELL:
+                sell_score += sig.confidence
+                sell_count += 1
+            else:
+                hold_count += 1
+
+        net_score = bull_score - sell_score
+
+        # --- Z-score of the score -------------------------------------------
+        score_history = self.state.setdefault("score_history", [])
+        score_history.append(net_score)
+        if len(score_history) > self.Z_WINDOW:
+            score_history.pop(0)
+
+        if len(score_history) >= 10:
+            mean_score = sum(score_history) / len(score_history)
+            var_score = sum((s - mean_score) ** 2 for s in score_history) / len(score_history)
+            std_score = var_score ** 0.5
+            if std_score > 0:
+                z_score = (net_score - mean_score) / std_score
+            else:
+                z_score = 0.0
+        else:
+            z_score = 0.0
+
+        self.state["net_score"] = round(net_score, 2)
+        self.state["z_score"] = round(z_score, 4)
+        self.state["buy_count"] = buy_count
+        self.state["sell_count"] = sell_count
+        self.state["hold_count"] = hold_count
+
+        # --- Trend filter ---------------------------------------------------
+        ema_trend = self._ema(history, self.TREND_N)
+        trend_ok = ema_trend is None or price >= ema_trend
+
+        # --- Compute TP and SL levels -------------------------------------
+        atr = self._atr(history, 14)
+
+        tp_price: float | None = None
+        sl_price: float | None = None
+
+        if atr > 0:
+            tp_price = gann_price + self.TP_ATR_MULT * atr
+            sl_price = gann_price - self.SL_ATR_MULT * atr
+        else:
+            tp_price = gann_price * 1.02
+            sl_price = gann_price * 0.99
+
+        # --- Decision: Entry / Strategy Exit / Hold ------------------------
+        position = self.state.get("long", False)
+
+        # Entry: strong consensus surge AND trend filter passes.
+        if (not position and z_score >= self.ENTRY_Z
+                and buy_count >= self.MIN_AGREE and trend_ok):
+            self.state["long"] = True
+            confidence = min(0.70 + 0.02 * buy_count, 0.9)
+            return Signal(
+                Action.BUY, confidence,
+                f"Alpha BUY: z-score {z_score:+.2f} (score {net_score:.1f}, "
+                f"{buy_count} buys, trend=up). TP={tp_price:.2f}, SL={sl_price:.2f}",
+                {
+                    "z_score": round(z_score, 4),
+                    "net_score": round(net_score, 2),
+                    "buy_count": buy_count,
+                    "sell_count": sell_count,
+                    "hold_count": hold_count,
+                    "trend_ok": trend_ok,
+                    "tp": round(tp_price, 2) if tp_price else None,
+                    "sl": round(sl_price, 2) if sl_price else None,
+                    "vwap": round(gann_price, 2),
+                    "atr": round(atr, 2),
+                },
+                tp_price=tp_price, sl_price=sl_price,
+            )
+
+        # Strategy exit: consensus shifts bearish while in position.
+        if position and z_score <= self.EXIT_Z:
+            self.state["long"] = False
+            return Signal(
+                Action.SELL, 0.75,
+                f"Alpha SELL: z-score {z_score:+.2f} below exit threshold "
+                f"(score {net_score:.1f}, {sell_count} sells vs {buy_count} buys)",
+                {
+                    "z_score": round(z_score, 4),
+                    "net_score": round(net_score, 2),
+                    "buy_count": buy_count,
+                    "sell_count": sell_count,
+                },
+            )
+
+        # Hold — TP/SL will handle normal exits.
+        return Signal(
+            Action.HOLD, 0.0,
+            f"Alpha hold: z-score {z_score:+.2f} (score {net_score:.1f}, "
+            f"{buy_count}b/{sell_count}s/{hold_count}h, trend={'up' if trend_ok else 'down'})",
+            {
+                "z_score": round(z_score, 4),
+                "net_score": round(net_score, 2),
+                "buy_count": buy_count,
+                "sell_count": sell_count,
+                "hold_count": hold_count,
+                "trend_ok": trend_ok,
+                "vwap": round(gann_price, 2),
+                "tp": round(tp_price, 2) if tp_price else None,
+                "sl": round(sl_price, 2) if sl_price else None,
+                "atr": round(atr, 2),
+            },
+        )
+
+
+def _accepts_vwap_static(strategy: Strategy) -> bool:
+    """Check whether a strategy's on_day() accepts the vwap parameter."""
+    import inspect
+    try:
+        sig = inspect.signature(strategy.on_day)
+        return "vwap" in sig.parameters
+    except (ValueError, TypeError):
+        return False
+
+
 def default_strategies() -> list[Strategy]:
     """The full strategy lineup: astrology concepts, traditional TA
     strategies, and astrology+indicator hybrids."""
     return [
+        AlphaStrategy(),
         LunarCycleStrategy(),
         MoonPhaseMomentumStrategy(),
         MercuryRetrogradeStrategy(),
