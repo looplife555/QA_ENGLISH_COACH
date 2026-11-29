@@ -334,6 +334,11 @@ HTML_PAGE = """<!doctype html>
   .pill-sm.sell { background:#3a1417; color:var(--red); }
   .pill-sm.hold { background:#21262d; color:var(--mut); }
   .reason { color:var(--mut); font-size:12.5px; }
+  .tabs { display:flex; gap:0; margin-bottom:18px; border-bottom:1px solid var(--line); }
+  .tab { padding:10px 28px; cursor:pointer; font-size:14px; font-weight:600;
+         color:var(--mut); border-bottom:2px solid transparent; transition:color .15s; }
+  .tab:hover { color:var(--fg); }
+  .tab.active { color:var(--blue); border-bottom-color:var(--blue); }
 </style>
 </head>
 <body>
@@ -345,7 +350,13 @@ HTML_PAGE = """<!doctype html>
 scientific trading method and nothing here is financial advice. Results are
 backtests on synthetic or user-supplied data.</div>
 
+<div class="tabs">
+  <div class="tab active" id="tabBacktest">📊 Backtest</div>
+  <div class="tab" id="tabLive">⚡ Live Feed</div>
+</div>
+
 <main>
+  <div id="view-backtest">
   <div class="panel">
     <div class="controls">
       <label class="ctl">Mode
@@ -386,7 +397,40 @@ backtests on synthetic or user-supplied data.</div>
       <label class="ctl"><input type="checkbox" id="showPhases" checked> Moon phase markers</label>
     </div>
   </div>
+  <div class="grid2">
+    <div class="panel">
+      <h2>Chart</h2>
+      <canvas id="chart" width="1100" height="380"></canvas>
+      <div class="legend">
+        <span class="lg-buy">BUY</span><span class="lg-sell">SELL</span>
+        <span class="lg-new">New Moon</span><span class="lg-full">Full Moon</span>
+        <span class="lg-retro">Mercury retrograde</span><span class="lg-eq">Equity</span>
+      </div>
+    </div>
+    <div class="panel">
+      <h2>Astro calendar</h2>
+      <div class="cal" id="calendar"></div>
+    </div>
+  </div>
 
+  <div class="panel">
+    <h2>Strategy performance <span class="muted" style="text-transform:none">(click a row to see its signals)</span></h2>
+    <table>
+      <thead><tr>
+        <th>Strategy</th><th>Description</th><th>Return %</th><th>CAGR %</th>
+        <th>Max DD %</th><th>Sharpe</th><th>Trades</th><th>Win %</th>
+      </tr></thead>
+      <tbody id="stratRows"></tbody>
+    </table>
+  </div>
+
+  <div class="panel">
+    <h2 id="sigTitle">Signals</h2>
+    <div id="sigList" class="muted">Run a backtest, then click a strategy row.</div>
+  </div>
+  </div><!-- /view-backtest -->
+
+  <div id="view-live" style="display:none">
   <div class="panel" id="dirPanel">
     <div class="controls" style="justify-content:space-between">
       <h2 style="margin:0">Live Direction <span class="muted" style="font-weight:400;text-transform:none;letter-spacing:0">· consensus of all strategies on the latest bar</span></h2>
@@ -405,22 +449,6 @@ backtests on synthetic or user-supplied data.</div>
       </div>
     </div>
     <div id="dirBody" style="margin-top:14px" class="muted">Loading live direction…</div>
-  </div>
-
-  <div class="grid2">
-    <div class="panel">
-      <h2>Chart</h2>
-      <canvas id="chart" width="1100" height="380"></canvas>
-      <div class="legend">
-        <span class="lg-buy">BUY</span><span class="lg-sell">SELL</span>
-        <span class="lg-new">New Moon</span><span class="lg-full">Full Moon</span>
-        <span class="lg-retro">Mercury retrograde</span><span class="lg-eq">Equity</span>
-      </div>
-    </div>
-    <div class="panel">
-      <h2>Astro calendar</h2>
-      <div class="cal" id="calendar"></div>
-    </div>
   </div>
 
   <div class="panel">
@@ -447,22 +475,7 @@ backtests on synthetic or user-supplied data.</div>
     <h2>Today's Panchang <span class="muted" style="font-weight:400;text-transform:none;letter-spacing:0">· live from Nitya Panchangam (free)</span></h2>
     <div id="panchang" class="muted">Loading panchang…</div>
   </div>
-
-  <div class="panel">
-    <h2>Strategy performance <span class="muted" style="text-transform:none">(click a row to see its signals)</span></h2>
-    <table>
-      <thead><tr>
-        <th>Strategy</th><th>Description</th><th>Return %</th><th>CAGR %</th>
-        <th>Max DD %</th><th>Sharpe</th><th>Trades</th><th>Win %</th>
-      </tr></thead>
-      <tbody id="stratRows"></tbody>
-    </table>
-  </div>
-
-  <div class="panel">
-    <h2 id="sigTitle">Signals</h2>
-    <div id="sigList" class="muted">Run a backtest, then click a strategy row.</div>
-  </div>
+  </div><!-- /view-live -->
 </main>
 
 <script>
@@ -470,6 +483,22 @@ let DATA = null;          // last backtest result
 let selected = "combined";
 
 const $ = id => document.getElementById(id);
+
+function switchTab(which) {
+  const tabs = { backtest: "tabBacktest", live: "tabLive" };
+  const views = { backtest: "view-backtest", live: "view-live" };
+  document.querySelectorAll(".tab").forEach(t => t.classList.remove("active"));
+  $(tabs[which]).classList.add("active");
+  Object.values(views).forEach(v => $(v).style.display = "none");
+  $(views[which]).style.display = "";
+  if (which === "live" && !_liveLoaded) {
+    _liveLoaded = true;
+    loadDirection();
+    loadPanchang();
+  }
+}
+
+let _liveLoaded = false;
 
 async function init() {
   const r = await fetch("/api/datasets");
@@ -486,6 +515,8 @@ async function init() {
   $("showRetro").addEventListener("change", draw);
   $("showPhases").addEventListener("change", draw);
   $("mode").addEventListener("change", toggleMode);
+  $("tabBacktest").addEventListener("click", () => switchTab("backtest"));
+  $("tabLive").addEventListener("click", () => switchTab("live"));
   toggleMode();
   await run();
   const c = await fetch("/api/calendar?days=60");
