@@ -906,7 +906,21 @@ function renderTrades() {
   const totalPnl = trades.reduce((a, t) => a + (t.pnl || 0), 0);
   const totalBars = trades.reduce((a, t) => a + (t.bars_held || 0), 0);
   const emdash = '—';
-  const fmtTs = (ts) => ts ? esc(ts) : emdash;
+  // Format timestamp in India Standard Time (IST, UTC+5:30)
+  const fmtTs = (ts) => {
+    if (!ts) return emdash;
+    const d = new Date(ts);
+    if (isNaN(d)) return esc(ts);
+    // IST = UTC + 5:30
+    const istOffset = 5 * 60 + 30; // minutes
+    const ist = new Date(d.getTime() + (istOffset + d.getTimezoneOffset()) * 60000);
+    const yyyy = ist.getFullYear();
+    const mm = String(ist.getMonth() + 1).padStart(2, '0');
+    const dd = String(ist.getDate()).padStart(2, '0');
+    const hh = String(ist.getHours()).padStart(2, '0');
+    const mi = String(ist.getMinutes()).padStart(2, '0');
+    return yyyy + '-' + mm + '-' + dd + ' ' + hh + ':' + mi + ' IST';
+  };
   const fmtPrice = (v) => v != null ? v.toFixed(2) : emdash;
   let rowsHtml = '';
   for (let i = 0; i < trades.length; i++) {
@@ -944,8 +958,8 @@ function renderTrades() {
     + '  </div>'
     + '  <table class="trades-table">'
     + '    <thead><tr>'
-    + '      <th>#</th><th>Entry Date</th><th>Entry Time (UTC)</th>'
-    + '      <th>Exit Date</th><th>Exit Time (UTC)</th><th>TF</th>'
+    + '      <th>#</th><th>Entry Date</th><th>Entry Time (IST)</th>'
+    + '      <th>Exit Date</th><th>Exit Time (IST)</th><th>TF</th>'
     + '      <th>Buy Price</th><th>Sell Price</th><th>Return %</th>'
     + '      <th>P&amp;L</th><th>Bars</th><th>Entry Conf</th>'
     + '      <th>Exit Conf</th><th>Reason</th>'
