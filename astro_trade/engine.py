@@ -33,6 +33,7 @@ class Trade:
     exit_confidence: float = 0.0
     pnl: float | None = None
     stop_loss_price: float | None = None
+    take_profit_price: float | None = None
     exit_type: str = "strategy"
 
     def to_dict(self) -> dict:
@@ -51,6 +52,7 @@ class Trade:
             "exit_confidence": self.exit_confidence,
             "pnl": round(self.pnl, 2) if self.pnl is not None else None,
             "stop_loss_price": round(self.stop_loss_price, 2) if self.stop_loss_price is not None else None,
+            "take_profit_price": round(self.take_profit_price, 2) if self.take_profit_price is not None else None,
             "exit_type": self.exit_type,
         }
 
@@ -261,6 +263,7 @@ def _run_one(name: str, label: str, description: str, strategy: Strategy,
                 trades.append(open_trade)
                 open_trade = None
                 sl_manager.on_sell()
+                strategy.notify_exit("stop_loss")
                 signals_out.append({"date": a.date.date().isoformat(), "action": "SELL",
                                     "confidence": 0.0, "reason": sl_reason})
 
@@ -278,9 +281,19 @@ def _run_one(name: str, label: str, description: str, strategy: Strategy,
             open_trade = Trade(a.date, None, price, None, None, sig.reason,
                                timeframe=timeframe, entry_confidence=sig.confidence)
             sl_manager.on_buy(price, a, history)
-            open_trade.stop_loss_price = sl_manager.current_sl()
+            # Use signal-provided SL if available, otherwise use the SL manager.
+            if sig.sl_price is not None:
+                open_trade.stop_loss_price = sig.sl_price
+                # Override the SL manager with the signal-provided price.
+                sl_manager.sl_price = sig.sl_price
+            else:
+                open_trade.stop_loss_price = sl_manager.current_sl()
+            # Store signal-provided TP.
+            if sig.tp_price is not None:
+                open_trade.take_profit_price = sig.tp_price
             signals_out.append({"date": a.date.date().isoformat(), "action": "BUY",
-                                "confidence": sig.confidence, "reason": sig.reason})
+                                "confidence": sig.confidence, "reason": sig.reason,
+                                "tp_price": sig.tp_price, "sl_price": sig.sl_price})
         elif sig.action == Action.SELL and position:
             cash = shares * price / fee
             shares = 0.0
@@ -295,15 +308,42 @@ def _run_one(name: str, label: str, description: str, strategy: Strategy,
             trades.append(open_trade)
             open_trade = None
             sl_manager.on_sell()
+            strategy.notify_exit("strategy")
             signals_out.append({"date": a.date.date().isoformat(), "action": "SELL",
                                 "confidence": sig.confidence, "reason": sig.reason})
 
-        # --- Equity loop with SL checks on remaining bars ---
+        # --- Equity loop with TP + SL checks on remaining bars ---
         for i, bar in enumerate(bars):
             # bars[0] was the execution price (already checked above).
             if i > 0 and position and sl_manager.active:
+                # --- Take-profit check ---
+                tp_hit = False
+                if open_trade and open_trade.take_profit_price is not None:
+                    if bar["close"] >= open_trade.take_profit_price:
+                        tp_hit = True
+                        tp_price_hit = open_trade.take_profit_price
+                        tp_reason = f"Take-profit hit: {bar['close']} >= TP {tp_price_hit}"
+
+                # --- Stop-loss check ---
                 sl_exit, sl_reason = sl_manager.on_bar(bar["close"], a, history)
-                if sl_exit:
+
+                if tp_hit:
+                    cash = shares * tp_price_hit / fee
+                    shares = 0.0
+                    position = False
+                    open_trade.exit_date = a.date
+                    open_trade.exit_price = tp_price_hit
+                    open_trade.return_pct = ((tp_price_hit / open_trade.entry_price) / (fee * fee) - 1.0) * 100.0
+                    open_trade.exit_confidence = 0.0
+                    open_trade.bars_held = len(equity) - entry_bar_idx
+                    open_trade.pnl = cash - entry_cash
+                    open_trade.exit_type = "take_profit"
+                    open_trade.reason = tp_reason
+                    trades.append(open_trade)
+                    open_trade = None
+                    sl_manager.on_sell()
+                    strategy.notify_exit("take_profit")
+                elif sl_exit:
                     cash = shares * bar["close"] / fee
                     shares = 0.0
                     position = False
@@ -318,6 +358,7 @@ def _run_one(name: str, label: str, description: str, strategy: Strategy,
                     trades.append(open_trade)
                     open_trade = None
                     sl_manager.on_sell()
+                    strategy.notify_exit("stop_loss")
             value = cash + shares * bar["close"]
             equity.append({
                 "date": a.date.date().isoformat(),
@@ -325,6 +366,15 @@ def _run_one(name: str, label: str, description: str, strategy: Strategy,
                 "price": bar["close"],
                 "in_market": position,
             })
+            # Also signal TP/SL on the execution bar for UI display.
+            if i == 0 and position and open_trade:
+                if open_trade.take_profit_price is not None:
+                    signals_out.append({"date": a.date.date().isoformat(),
+                                        "action": "TP_SET",
+                                        "confidence": 0.0,
+                                        "reason": f"TP set at {open_trade.take_profit_price:.2f}",
+                                        "tp_price": open_trade.take_profit_price,
+                                        "sl_price": open_trade.stop_loss_price})
     # Close any open trade at the last price for metric completeness.
     if open_trade is not None and equity:
         last_price = equity[-1]["price"]
@@ -334,6 +384,7 @@ def _run_one(name: str, label: str, description: str, strategy: Strategy,
         open_trade.bars_held = len(equity) - entry_bar_idx
         open_trade.pnl = (cash + shares * last_price) - entry_cash
         open_trade.exit_type = "end_of_data"
+        strategy.notify_exit("end_of_data")
         trades.append(open_trade)
 
     return StrategyResult(
