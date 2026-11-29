@@ -20,7 +20,7 @@ from .data import DATASETS, get_dataset, load_csv, synthetic_series, synthetic_s
 from .engine import run_backtest, live_direction
 from .ephemeris import compute_day, next_events
 from .live import (fetch_panchang, panchang_summary, live_dataset_choices,
-                   fetch_live_series, fetch_binance_klines)
+                   fetch_live_series, fetch_binance_klines, LIVE_COINS)
 from .panchang import muhurta_timings
 from .strategies import default_strategies
 
@@ -97,8 +97,11 @@ async def api_upload(file: UploadFile = File(...)):
 @app.get("/api/backtest")
 def api_backtest(dataset: str = "btc", fee: float = 10.0):
     fee = max(0.0, min(10000.0, fee))
-    if dataset in DATASETS or dataset in ("btc_live", "eth_live"):
-        prices = get_dataset(dataset)
+    if dataset in DATASETS or dataset in LIVE_COINS:
+        if dataset in DATASETS:
+            prices = get_dataset(dataset)
+        else:
+            prices = fetch_live_series(dataset, tf="1d", days=365)
     elif dataset in _uploads:
         prices = _uploads[dataset]
     else:
@@ -152,15 +155,15 @@ def _live_prices(dataset: str, tf: str, days: int) -> list[dict]:
     today = datetime.now(timezone.utc).date()
     start = datetime(today.year, today.month, today.day) - timedelta(days=days)
 
-    if dataset in ("btc_live", "eth_live"):
-        symbol = "BTCUSDT" if dataset == "btc_live" else "ETHUSDT"
-        live = fetch_binance_klines(symbol=symbol, tf=tf, days=days)
+    if dataset in LIVE_COINS:
+        coin = LIVE_COINS[dataset]
+        live = fetch_live_series(dataset, tf=tf, days=days)
         if live:
             return live
         # Offline fallback: synthetic series ending today.
         return synthetic_series_tf(tf, start=start, days=days,
-                                   start_price=90_000.0 if dataset == "btc_live"
-                                   else 3000.0, vol_annual=0.55, seed=11)
+                                   start_price=coin["default_price"],
+                                   vol_annual=0.70, seed=11)
     if dataset in DATASETS:
         cfg = DATASETS[dataset]
         return synthetic_series_tf(tf, start=start, days=days,
