@@ -177,10 +177,17 @@ def _executions(strategy: Strategy, prices: list[dict], astro_by_day: dict,
     methods, which use VWAP as the canonical price input).
     """
     if strategy.intraday:
+        full_ephem = strategy.full_ephemeris
         for point in prices:
             dt = point["date"]
-            if dt not in moon_cache:
-                moon_cache[dt] = compute_moon_day(dt)
+            if full_ephem:
+                # Full ephemeris at each bar for strategies that need all
+                # 7 planets (outer-planet aspects, etc.).
+                if dt not in moon_cache:
+                    moon_cache[dt] = compute_day(dt)
+            else:
+                if dt not in moon_cache:
+                    moon_cache[dt] = compute_moon_day(dt)
             bar_vwap = point.get("vwap", point["close"])
             yield moon_cache[dt], point["close"], [point], bar_vwap
     else:
