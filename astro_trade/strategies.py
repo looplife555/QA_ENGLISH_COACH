@@ -28,13 +28,15 @@ from .ephemeris import (
     NatalChart,
     BLOCKED_NAKSHATRAS,
     aspect_between,
+    compute_aspects,
     in_cardinal_window,
     nakshatra_of,
+    moon_nakshatra,
 )
 from .indicators import ema, fib_levels, rsi, sma, swing_high_low, vwap as vwap_indicator
 from .gann import (
     gann_angle_of, gann_level, gann_levels, gann_fan, gann_hexagon_levels,
-    gann_time_cycles, gann_time_projections, find_gann_pivot,
+    gann_sq9_grid, gann_time_cycles, gann_time_projections, find_gann_pivot,
 )
 from .panchang import (
     PanchangDay,
@@ -2046,11 +2048,21 @@ class MoonHarmonicIntradayStrategy(Strategy):
         if init is not None:
             return init
 
-        if not position and (in_waxing or at_quarter):
+        # VWAP entry confirmation + astrological risk check.
+        vwap_ok = vwap is None or price >= vwap
+        from .stoploss import assess_astro_risk
+        risk = assess_astro_risk(day)
+        risk_ok = not risk.should_flatten
+
+        if not position and (in_waxing or at_quarter) and vwap_ok and risk_ok:
             self.state["long"] = True
+            m_nak, m_pada = moon_nakshatra(day.date) if hasattr(day, "date") else ("", 0)
             return Signal(Action.BUY, 0.65,
-                          f"Moon harmonic BUY: elongation {e:.1f}° (waxing={in_waxing}, quarter={at_quarter})",
-                          {"elongation": round(e, 1), "phase": day.moon_phase})
+                          f"Moon harmonic BUY: elongation {e:.1f}° (waxing={in_waxing}, quarter={at_quarter}, "
+                          f"vwap_ok={vwap_ok}, nakshatra={m_nak})",
+                          {"elongation": round(e, 1), "phase": day.moon_phase,
+                           "nakshatra": m_nak, "vwap": round(vwap, 2) if vwap else None,
+                           "risk_level": risk.level})
         if position and in_waning:
             self.state["long"] = False
             return Signal(Action.SELL, 0.65,
@@ -2098,11 +2110,18 @@ class MarsJupiterTimingStrategy(Strategy):
         if init is not None:
             return init
 
-        if bullish and not bearish and not position:
+        vwap_ok = vwap is None or price >= vwap
+        from .stoploss import assess_astro_risk
+        risk = assess_astro_risk(day)
+        risk_ok = not risk.should_flatten
+
+        if bullish and not bearish and not position and vwap_ok and risk_ok:
             self.state["long"] = True
             return Signal(Action.BUY, 0.7,
-                          f"Mars-Jupiter BUY: {mj.kind} ({mj.separation:.1f}°)",
-                          {"aspect": mj.kind, "separation": round(mj.separation, 1)})
+                          f"Mars-Jupiter BUY: {mj.kind} ({mj.separation:.1f}°, vwap_ok={vwap_ok})",
+                          {"aspect": mj.kind, "separation": round(mj.separation, 1),
+                           "vwap": round(vwap, 2) if vwap else None,
+                           "risk_level": risk.level})
         if bearish and not bullish and position:
             self.state["long"] = False
             return Signal(Action.SELL, 0.65,
@@ -2144,7 +2163,12 @@ class AspectStrengthStrategy(Strategy):
         strong = 0
         weak = 0
         hits: list[str] = []
-        for asp in day.aspects:
+        # Use compute_aspects for a complete snapshot, fallback to day.aspects.
+        if day.longitudes:
+            all_aspects = compute_aspects(day.longitudes)
+        else:
+            all_aspects = day.aspects
+        for asp in all_aspects:
             if asp.planet_a in self.FAST_PLANETS or asp.planet_b in self.FAST_PLANETS:
                 if asp.kind in self.STRONG:
                     strong += 1
@@ -2161,11 +2185,13 @@ class AspectStrengthStrategy(Strategy):
         if init is not None:
             return init
 
-        if bullish and not position:
+        vwap_ok = vwap is None or price >= vwap
+        if bullish and not position and vwap_ok:
             self.state["long"] = True
             return Signal(Action.BUY, min(0.6 + 0.1 * (strong - weak), 0.85),
-                          f"Strong aspects dominate (strong={strong}, weak={weak})",
-                          {"strong": strong, "weak": weak, "hits": hits[:5]})
+                          f"Strong aspects dominate (strong={strong}, weak={weak}, vwap_ok={vwap_ok})",
+                          {"strong": strong, "weak": weak, "hits": hits[:5],
+                           "vwap": round(vwap, 2) if vwap else None})
         if weak > strong and position:
             self.state["long"] = False
             return Signal(Action.SELL, 0.6,
@@ -2209,16 +2235,17 @@ class MercuryMoonFluxStrategy(Strategy):
         prev_bullish = self.state.get("was_bullish", None)
         self.state["was_bullish"] = bullish
         self.state["mercury_moon_sep"] = round(sep, 1)
+        vwap_ok = vwap is None or price >= vwap
 
         init = self._ensure_entry(bullish, f"Mercury below Moon (sep {sep:.1f}°)")
         if init is not None:
             return init
 
-        if bullish and not position and prev_bullish is not None and prev_bullish is False:
+        if bullish and not position and prev_bullish is not None and prev_bullish is False and vwap_ok:
             self.state["long"] = True
             return Signal(Action.BUY, 0.6,
-                          f"Mercury-Moon flux BUY: Mercury below Moon (sep {sep:.1f}°)",
-                          {"separation": round(sep, 1)})
+                          f"Mercury-Moon flux BUY: Mercury below Moon (sep {sep:.1f}°, vwap_ok={vwap_ok})",
+                          {"separation": round(sep, 1), "vwap": round(vwap, 2) if vwap else None})
         if not bullish and position and prev_bullish is not None and prev_bullish is True:
             self.state["long"] = False
             return Signal(Action.SELL, 0.6,
@@ -2277,11 +2304,14 @@ class ZodiacSignTimingStrategy(Strategy):
         if init is not None:
             return init
 
-        if in_strong and not position and prev_strong is False:
+        vwap_ok = vwap is None or price >= vwap
+        if in_strong and not position and prev_strong is False and vwap_ok:
             self.state["long"] = True
+            m_nak, _ = moon_nakshatra(day.date) if hasattr(day, "date") else ("", 0)
             return Signal(Action.BUY, 0.6,
-                          f"Zodiac timing BUY: Sun in {sign} (strong sign)",
-                          {"sign": sign, "sun_longitude": round(sun_lon, 1)})
+                          f"Zodiac timing BUY: Sun in {sign} (strong sign, vwap_ok={vwap_ok}, nakshatra={m_nak})",
+                          {"sign": sign, "sun_longitude": round(sun_lon, 1),
+                           "nakshatra": m_nak, "vwap": round(vwap, 2) if vwap else None})
         if not in_strong and position and prev_strong is True:
             self.state["long"] = False
             return Signal(Action.SELL, 0.55,
@@ -2325,6 +2355,13 @@ class GannDeathLineStrategy(Strategy):
                     asp.kind in self.DEATH_ASPECTS):
                 death_hit = asp
                 break
+
+        # VWAP is the canonical Gann price input.
+        gann_price = vwap if vwap is not None else price
+        # Gann Square of Nine grid for support/resistance levels.
+        sq9 = gann_sq9_grid(gann_price, rings=2)
+        # Gann time projections for reversal timing.
+        proj = gann_time_projections(day.date, [30, 60, 90]) if hasattr(day, "date") else []
 
         position = self.state.get("long", False)
         flat = self.state.get("flat", False)
@@ -2399,11 +2436,13 @@ class VenusAspectMomentumStrategy(Strategy):
         if init is not None:
             return init
 
-        if bullish and not position:
+        vwap_ok = vwap is None or price >= vwap
+        if bullish and not position and vwap_ok:
             self.state["long"] = True
             return Signal(Action.BUY, min(0.6 + 0.1 * (bull - bear), 0.85),
-                          f"Venus momentum BUY: bull={bull}, bear={bear}",
-                          {"bull": bull, "bear": bear, "hits": hits[:5]})
+                          f"Venus momentum BUY: bull={bull}, bear={bear}, vwap_ok={vwap_ok}",
+                          {"bull": bull, "bear": bear, "hits": hits[:5],
+                           "vwap": round(vwap, 2) if vwap else None})
         if bear > bull and position:
             self.state["long"] = False
             return Signal(Action.SELL, 0.6,
@@ -2464,12 +2503,14 @@ class JupiterSaturnConjunctionStrategy(Strategy):
         if init is not None:
             return init
 
-        if adjusted_bullish and not position and prev_bullish is False:
+        vwap_ok = vwap is None or price >= vwap
+        if adjusted_bullish and not position and prev_bullish is False and vwap_ok:
             self.state["long"] = True
             return Signal(Action.BUY, min(0.6 + 0.05 * moon_conf, 0.8),
-                          f"Jupiter-Saturn {js.kind} ({js.separation:.1f}°) - expansion + Moon confirm",
+                          f"Jupiter-Saturn {js.kind} ({js.separation:.1f}°) - expansion + Moon confirm, vwap_ok={vwap_ok}",
                           {"aspect": js.kind, "separation": round(js.separation, 1),
-                           "moon_confirmation": moon_conf})
+                           "moon_confirmation": moon_conf,
+                           "vwap": round(vwap, 2) if vwap else None})
         if consolidate and position and prev_bullish is True:
             self.state["long"] = False
             return Signal(Action.SELL, 0.65,
