@@ -17,7 +17,7 @@ from fastapi import FastAPI, File, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse
 
 from .data import DATASETS, get_dataset, load_csv, synthetic_series, synthetic_series_tf, TIMEFRAMES
-from .engine import run_backtest, live_direction
+from .engine import run_backtest, live_direction, compare_strategies, _metrics, _infer_bars_per_year
 from .data_cache import get_cached, store_cached, is_cached, cache_info, list_cache, clear_cache
 from .stoploss import StopLossManager, default_config, intraday_config, assess_astro_risk
 from .ephemeris import compute_day, next_events
@@ -701,6 +701,51 @@ def _live_prices(dataset: str, tf: str, days: int) -> tuple[list[dict], str, boo
     # Unknown -> default to synthetic BTC so the panel still works.
     return synthetic_series_tf(tf, start=start, days=days, start_price=90_000.0,
                                vol_annual=0.55, seed=11), "synthetic", False
+
+
+@app.get("/api/compare")
+def api_compare(dataset: str = "btc", tf: str = "1d", fee: float = 10.0,
+                start: str | None = None, end: str | None = None,
+                rf: float = 0.0):
+    """Strategy comparison using the full risk-adjusted matrix.
+
+    Runs a backtest and returns all strategies ranked by a composite
+    robustness score (Sharpe, Sortino, Calmar, win rate, profit factor,
+    drawdown duration). Includes benchmark comparison (Buy & Hold).
+
+    risk-free rate (rf) is annualized and subtracted from returns when
+    computing Sharpe/Sortino. Default 0% (no risk-free rate).
+    """
+    fee_bps = max(0.0, min(10000.0, fee))
+    if tf not in TIMEFRAMES:
+        return JSONResponse({"error": f"Unknown timeframe {tf!r}"}, status_code=400)
+    prices, source, is_live = _live_prices(dataset, tf, 365)
+    if not prices:
+        return JSONResponse({"error": "no price data available"}, status_code=503)
+    strategies = default_strategies()
+    report = run_backtest(prices, strategies=strategies, initial_cash=10000,
+                          fee_bps=fee_bps, timeframe=tf)
+    # Recompute metrics with risk-free rate if provided.
+    bars_per_year = _infer_bars_per_year(prices)
+    for r in report.results:
+        r.metrics = _metrics(r.equity, r.trades, 10000, bars_per_year, risk_free_rate=rf)
+    report.buy_and_hold = _metrics(
+        [{"date": p["date"].isoformat(), "value": 10000 * p["close"] / prices[0]["close"],
+          "price": p["close"], "in_market": True} for p in prices],
+        [], 10000, bars_per_year, risk_free_rate=rf)
+    report.buy_and_hold["total_return_pct"] = round(
+        (prices[-1]["close"] / prices[0]["close"] - 1.0) * 100.0, 2)
+    comparison = compare_strategies(report.results, benchmark=report.buy_and_hold)
+    return {
+        "comparison": comparison,
+        "benchmark": report.buy_and_hold,
+        "dataset": dataset,
+        "timeframe": tf,
+        "source": source,
+        "is_live": is_live,
+        "bars": len(prices),
+        "risk_free_rate": rf,
+    }
 
 
 @app.get("/api/direction")
