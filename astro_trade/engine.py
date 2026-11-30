@@ -94,8 +94,18 @@ class BacktestReport:
 
 
 def _metrics(equity: list[dict], trades: list[Trade], initial: float,
-             bars_per_year: int = 365) -> dict:
-    """Return standard performance metrics from an equity curve."""
+             bars_per_year: int = 365, risk_free_rate: float = 0.0) -> dict:
+    """Return comprehensive performance metrics from an equity curve.
+
+    Includes the full risk-adjusted comparison matrix:
+    - Total return, CAGR
+    - Sharpe ratio (risk-free rate adjustable, annualized by bars_per_year)
+    - Sortino ratio (downside deviation only)
+    - Calmar ratio (CAGR / Max Drawdown)
+    - Max drawdown (%) and drawdown duration (bars + calendar days)
+    - Win rate, profit factor, average win/loss
+    - Exposure, trade count
+    """
     if not equity:
         return {}
     final = equity[-1]["value"]
@@ -105,44 +115,139 @@ def _metrics(equity: list[dict], trades: list[Trade], initial: float,
     years = max((end_d - start_d).days / 365.25, 1e-9)
     cagr = ((final / initial) ** (1.0 / years) - 1.0) * 100.0
 
-    # Max drawdown on the equity curve.
-    peak, mdd = equity[0]["value"], 0.0
-    for pt in equity:
-        peak = max(peak, pt["value"])
-        mdd = min(mdd, pt["value"] / peak - 1.0)
+    # Max drawdown on the equity curve + duration tracking.
+    peak = equity[0]["value"]
+    mdd = 0.0
+    peak_idx = 0
+    trough_idx = 0
+    for i, pt in enumerate(equity):
+        if pt["value"] > peak:
+            peak = pt["value"]
+            peak_idx = i
+        dd = pt["value"] / peak - 1.0
+        if dd < mdd:
+            mdd = dd
+            trough_idx = i
     mdd *= 100.0
+    dd_duration_bars = trough_idx - peak_idx if trough_idx > peak_idx else 0
+    dd_duration_days = (end_d - start_d).days * (dd_duration_bars / max(len(equity), 1))
 
-    # Per-bar returns -> Sharpe, annualized by bars-per-year.
+    # Per-bar returns -> Sharpe & Sortino, annualized by bars_per_year.
     daily: list[float] = []
     for prev, cur in zip(equity, equity[1:]):
         if prev["value"] > 0:
             daily.append(cur["value"] / prev["value"] - 1.0)
     sharpe = 0.0
+    sortino = 0.0
+    rf_per_bar = risk_free_rate / bars_per_year if risk_free_rate > 0 else 0.0
     if len(daily) > 2:
         n = len(daily)
         mean = sum(daily) / n
         var = sum((r - mean) ** 2 for r in daily) / (n - 1)
-        sharpe = (mean / math.sqrt(var)) * math.sqrt(bars_per_year) if var > 0 else 0.0
+        std = math.sqrt(var) if var > 0 else 0.0
+        # Sharpe: (mean - rf) / std * sqrt(bars_per_year)
+        sharpe = ((mean - rf_per_bar) / std) * math.sqrt(bars_per_year) if std > 0 else 0.0
+        # Sortino: only downside deviation (returns below target).
+        downside = [r for r in daily if r < rf_per_bar]
+        if downside:
+            dd_var = sum((r - rf_per_bar) ** 2 for r in downside) / len(downside)
+            dd_std = math.sqrt(dd_var) if dd_var > 0 else 0.0
+            sortino = ((mean - rf_per_bar) / dd_std) * math.sqrt(bars_per_year) if dd_std > 0 else 0.0
+
+    # Calmar: CAGR / Max Drawdown (annualized return per unit of drawdown).
+    calmar = cagr / abs(mdd) if mdd < 0 else 0.0
 
     closed = [t for t in trades if t.return_pct is not None]
     wins = [t for t in closed if t.return_pct > 0]
+    losses = [t for t in closed if t.return_pct <= 0]
     win_rate = 100.0 * len(wins) / len(closed) if closed else 0.0
     gross_win = sum(t.return_pct for t in wins)
-    gross_loss = -sum(t.return_pct for t in closed if t.return_pct <= 0)
+    gross_loss = -sum(t.return_pct for t in losses)
     profit_factor = gross_win / gross_loss if gross_loss > 0 else (float("inf") if gross_win > 0 else 0.0)
+    avg_win = gross_win / len(wins) if wins else 0.0
+    avg_loss = gross_loss / len(losses) if losses else 0.0
     exposure = sum(1 for pt in equity if pt["in_market"]) / len(equity) * 100.0 if equity else 0.0
 
     return {
         "total_return_pct": round(total_ret, 2),
         "cagr_pct": round(cagr, 2),
         "max_drawdown_pct": round(mdd, 2),
+        "max_drawdown_duration_bars": dd_duration_bars,
+        "max_drawdown_duration_days": round(dd_duration_days, 1),
         "sharpe": round(sharpe, 2),
+        "sortino": round(sortino, 2),
+        "calmar": round(calmar, 2),
         "trades": len(trades),
         "win_rate_pct": round(win_rate, 1),
         "profit_factor": round(profit_factor, 2) if profit_factor != float("inf") else "inf",
+        "avg_win_pct": round(avg_win, 2),
+        "avg_loss_pct": round(avg_loss, 2),
         "exposure_pct": round(exposure, 1),
     }
 
+
+
+
+def compare_strategies(results: list[StrategyResult],
+                       benchmark: dict | None = None) -> list[dict]:
+    """Compare strategies using the full risk-adjusted matrix.
+
+    Returns a list of comparison rows, one per strategy, sorted by a
+    composite robustness score. Each row includes:
+    - name, label, and all metrics
+    - vs_benchmark_return: return difference vs benchmark
+    - vs_benchmark_drawdown: drawdown difference vs benchmark
+    - robustness_score: weighted composite of Sharpe, Sortino, Calmar,
+      and drawdown duration (higher = more robust).
+
+    The robustness score emphasizes risk-adjusted consistency over raw
+    return, matching the principle that "Strategy B may be more robust
+    even with lower return."
+    """
+    rows: list[dict] = []
+    for r in results:
+        m = r.metrics
+        if not m:
+            continue
+        row = {
+            "name": r.name,
+            "label": r.label,
+            **m,
+        }
+        if benchmark:
+            row["vs_benchmark_return_pct"] = round(
+                m["total_return_pct"] - benchmark.get("total_return_pct", 0), 2)
+            row["vs_benchmark_drawdown_pct"] = round(
+                m["max_drawdown_pct"] - benchmark.get("max_drawdown_pct", 0), 2)
+            row["vs_benchmark_sharpe"] = round(
+                m["sharpe"] - benchmark.get("sharpe", 0), 2)
+        else:
+            row["vs_benchmark_return_pct"] = None
+            row["vs_benchmark_drawdown_pct"] = None
+            row["vs_benchmark_sharpe"] = None
+
+        # Composite robustness score (0-100).
+        # Weights: Sharpe (25%), Sortino (20%), Calmar (20%),
+        # Win rate (15%), Profit factor (10%), Drawdown duration (10%).
+        sharpe_score = max(0.0, min(m["sharpe"] / 3.0, 1.0)) * 25.0
+        sortino_score = max(0.0, min(m["sortino"] / 3.0, 1.0)) * 20.0
+        calmar_score = max(0.0, min(m["calmar"] / 3.0, 1.0)) * 20.0
+        winrate_score = (m["win_rate_pct"] / 100.0) * 15.0
+        pf = m["profit_factor"]
+        pf_val = float(pf) if isinstance(pf, str) and pf != "inf" else (
+            999.0 if pf == "inf" else (pf if isinstance(pf, (int, float)) else 0.0))
+        pf_score = max(0.0, min(pf_val / 2.0, 1.0)) * 10.0
+        # Drawdown duration: shorter is better. Cap at 100 bars = 0 score.
+        dd_dur = m.get("max_drawdown_duration_bars", 0)
+        dd_dur_score = max(0.0, (1.0 - min(dd_dur / 100.0, 1.0))) * 10.0
+        row["robustness_score"] = round(
+            sharpe_score + sortino_score + calmar_score +
+            winrate_score + pf_score + dd_dur_score, 1)
+
+        rows.append(row)
+
+    rows.sort(key=lambda x: x["robustness_score"], reverse=True)
+    return rows
 
 def _group_by_day(prices: list[dict]) -> list[tuple]:
     """Group bars by calendar day: [(day_date, [bars...]), ...]."""
