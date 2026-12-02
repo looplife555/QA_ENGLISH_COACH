@@ -88,6 +88,33 @@ def vwap(bars: list[dict], lookback: int = 20) -> float | None:
 FIB_RATIOS = (0.0, 0.236, 0.382, 0.5, 0.618, 0.786, 1.0, 1.618)
 
 
+def atr(values: list[float], period: int = 14) -> list[float]:
+    """Average True Range.
+
+    ATR measures price volatility using the True Range, which is the
+    maximum of: current high-low, |current high - prev close|,
+    |current low - prev close|.
+    """
+    tr_list: list[float] = []
+    for i in range(len(values)):
+        if i == 0:
+            tr = values[i] if values[i] else 0.0
+        else:
+            tr = max(
+                values[i] - values[i - 1],
+                abs(values[i] - values[i - 1]),
+            )
+        tr_list.append(tr)
+    out: list[float] = []
+    for i in range(len(values)):
+        if i < period - 1:
+            out.append(0.0)
+            continue
+        window = tr_list[i - period + 1:i + 1]
+        out.append(sum(window) / len(window))
+    return out
+
+
 def fib_levels(swing_high: float, swing_low: float) -> dict[float, float]:
     """Map Fibonacci ratios to price levels between a swing high and low.
 
