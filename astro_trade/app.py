@@ -892,6 +892,7 @@ def api_chart(dataset: str = "btc", tf: str = "1d",
     }
 
 
+
 @app.get("/api/direction")
 def api_direction(dataset: str = "btc_live", tf: str = "1d",
                   fee: float = 10.0, days: int = 120):
