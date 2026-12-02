@@ -9,6 +9,7 @@ Run:  python run_astro_trade.py   (opens http://localhost:8100)
 """
 from __future__ import annotations
 
+import math
 import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -21,6 +22,10 @@ from .engine import run_backtest, live_direction, compare_strategies, _metrics, 
 from .data_cache import get_cached, store_cached, is_cached, cache_info, list_cache, clear_cache
 from .stoploss import StopLossManager, default_config, intraday_config, assess_astro_risk
 from .ephemeris import compute_day, next_events
+from .charting import (transform_chart, compute_indicator, apply_scale,
+                       CHART_TYPES, DRAWING_TOOLS, INDICATORS, SCALE_TYPES, GRAPH_DRAW_TYPES,
+                       fibonacci_levels, fibonacci_fan, gann_fan, pitchfork,
+                       linear_regression_channel, raff_regression_channel, zigzag, gann_grid)
 from .live import (fetch_panchang, panchang_summary, live_dataset_choices,
                    fetch_live_series, fetch_live_price, fetch_binance_klines, LIVE_COINS,
                    fetch_historical_series)
@@ -748,6 +753,145 @@ def api_compare(dataset: str = "btc", tf: str = "1d", fee: float = 10.0,
     }
 
 
+# ---------------------------------------------------------------------------
+# Chart types / tools catalog (Sierra Chart + ExoCharts)
+# ---------------------------------------------------------------------------
+
+@app.get("/api/chart/types")
+def api_chart_types():
+    """List all available chart types, drawing tools, indicators,
+    scale types, and graph draw types — replicated from Sierra Chart
+    and ExoCharts."""
+    return {
+        "chart_types": CHART_TYPES,
+        "drawing_tools": DRAWING_TOOLS,
+        "indicators": INDICATORS,
+        "scale_types": SCALE_TYPES,
+        "graph_draw_types": GRAPH_DRAW_TYPES,
+    }
+
+
+@app.get("/api/chart")
+def api_chart(dataset: str = "btc", tf: str = "1d",
+              chart_type: str = "candlestick",
+              scale: str = "linear",
+              indicators: str = "",
+              drawings: str = ""):
+    """Chart data with chart types, indicators, scale, and drawings.
+
+    Parameters:
+        dataset: dataset id (btc, etc.)
+        tf: timeframe (5m, 15m, 30m, 1h, 4h, 1d)
+        chart_type: candlestick, ohlc_bar, line, mountain, heikin_ashi,
+            point_and_figure, kagi, renko, three_line_break, price_volume,
+            candle_price_volume
+        scale: linear or log
+        indicators: comma-separated indicator names (vwap, bollinger_bands,
+            macd, atr, volume_profile, tpo_profile, cvd, open_interest,
+            net_longs_shorts, footprint)
+        drawings: comma-separated drawing tool specs. Each spec is
+            "tool:high:low" or "tool:high:low:x1:y1:x2:y2" etc.
+            Example: "fib_retracement:110:90,gann_fan:110:90"
+    """
+    if tf not in TIMEFRAMES:
+        return JSONResponse({"error": f"Unknown timeframe {tf!r}"}, status_code=400)
+
+    prices, source, is_live = _live_prices(dataset, tf, 365)
+    if not prices:
+        return JSONResponse({"error": "no price data available"}, status_code=503)
+
+    # Apply chart type transformation
+    chart_data = transform_chart(prices, chart_type)
+
+    # Compute indicators
+    ind_names = [i.strip() for i in indicators.split(",") if i.strip()]
+    indicator_data: dict[str, list] = {}
+    for name in ind_names:
+        try:
+            indicator_data[name] = compute_indicator(prices, name)
+        except Exception as exc:
+            return JSONResponse({"error": f"Indicator {name!r} failed: {exc}"}, status_code=400)
+
+    # Compute drawings
+    drawing_results: list[dict] = []
+    drawing_specs = [d.strip() for d in drawings.split(",") if d.strip()]
+    for spec in drawing_specs:
+        parts = spec.split(":")
+        tool = parts[0] if parts else ""
+        try:
+            if tool in ("fib_retracement", "fib_fan"):
+                if len(parts) >= 3:
+                    high = float(parts[1])
+                    low = float(parts[2])
+                    if tool == "fib_retracement":
+                        drawing_results.append({"tool": tool, "data": fibonacci_levels(high, low)})
+                    else:
+                        drawing_results.append({"tool": tool, "data": fibonacci_fan(high, low)})
+            elif tool == "gann_fan":
+                if len(parts) >= 3:
+                    high = float(parts[1])
+                    low = float(parts[2])
+                    drawing_results.append({"tool": tool, "data": gann_fan(high, low)})
+            elif tool in ("pitchfork", "pitchfork_schiff", "pitchfork_modified"):
+                if len(parts) >= 3:
+                    high = float(parts[1])
+                    low = float(parts[2])
+                    variant = "standard"
+                    if tool == "pitchfork_schiff":
+                        variant = "schiff"
+                    elif tool == "pitchfork_modified":
+                        variant = "modified_schiff"
+                    # If x indices provided, use them; otherwise use 0, n/2, n
+                    x_points = [float(parts[3]), float(parts[4]), float(parts[5])] if len(parts) >= 6 else [0, 50, 100]
+                    drawing_results.append({"tool": tool, "data": pitchfork(high, low, x_points, variant)})
+            elif tool == "linear_regression":
+                period = int(parts[1]) if len(parts) >= 2 else 20
+                closes = [p["close"] for p in prices]
+                drawing_results.append({"tool": tool, "data": linear_regression_channel(closes, period)})
+            elif tool == "raff_channel":
+                period = int(parts[1]) if len(parts) >= 2 else 20
+                closes = [p["close"] for p in prices]
+                drawing_results.append({"tool": tool, "data": raff_regression_channel(closes, period)})
+            elif tool == "zigzag":
+                threshold = float(parts[1]) if len(parts) >= 2 else 0.05
+                closes = [p["close"] for p in prices]
+                drawing_results.append({"tool": tool, "data": zigzag(closes, threshold)})
+            elif tool == "gann_grid":
+                price = float(parts[1]) if len(parts) >= 2 else prices[-1]["close"]
+                high = float(parts[2]) if len(parts) >= 3 else max(p["high"] for p in prices)
+                low = float(parts[3]) if len(parts) >= 4 else min(p["low"] for p in prices)
+                rings = int(parts[4]) if len(parts) >= 5 else 3
+                drawing_results.append({"tool": tool, "data": gann_grid(price, high, low, rings)})
+        except (ValueError, IndexError) as exc:
+            drawing_results.append({"tool": tool, "error": str(exc)})
+
+    # Apply scale to price values if log scale
+    scaled_prices = prices
+    if scale == "log":
+        for p in prices:
+            p["_log_close"] = math.log(max(p["close"], 1e-10))
+
+    return {
+        "dataset": dataset,
+        "timeframe": tf,
+        "chart_type": chart_type,
+        "scale": scale,
+        "source": source,
+        "is_live": is_live,
+        "bars": len(chart_data),
+        "chart_data": chart_data,
+        "prices": [
+            {
+                "date": p["date"].isoformat() if hasattr(p["date"], "isoformat") else str(p["date"]),
+                "open": p["open"], "high": p["high"], "low": p["low"],
+                "close": p["close"], "volume": p.get("volume", 0),
+            } for p in prices
+        ],
+        "indicators": indicator_data,
+        "drawings": drawing_results,
+    }
+
+
 @app.get("/api/direction")
 def api_direction(dataset: str = "btc_live", tf: str = "1d",
                   fee: float = 10.0, days: int = 120):
@@ -1062,6 +1206,7 @@ HTML_PAGE = """<!doctype html>
 <div class="container">
 <div class="tabs">
   <div class="tab active" id="tabBacktest">📊 Backtest</div>
+  <div class="tab" id="tabCharts">📈 Charts</div>
   <div class="tab" id="tabLive">⚡ Live Feed</div>
 </div>
 
@@ -1227,6 +1372,89 @@ HTML_PAGE = """<!doctype html>
       </div>
     </div>
   </div><!-- /view-live -->
+
+  <!-- ===================== CHARTS VIEW ===================== -->
+  <div id="view-charts" style="display:none">
+    <div class="panel">
+      <h2>Chart controls <span class="muted">· Sierra Chart / ExoCharts charting options</span></h2>
+      <div class="controls" style="flex-wrap:wrap;gap:10px">
+        <label class="ctl">Dataset
+          <select id="chartDataset"></select>
+        </label>
+        <label class="ctl">Timeframe
+          <select id="chartTf">
+            <option value="5m">5-minute</option>
+            <option value="15m">15-minute</option>
+            <option value="30m">30-minute</option>
+            <option value="1h">Hourly</option>
+            <option value="4h">4-hour</option>
+            <option value="1d" selected>Daily</option>
+          </select>
+        </label>
+        <label class="ctl">Chart Type
+          <select id="chartType">
+            <option value="candlestick" selected>Candlestick</option>
+            <option value="ohlc_bar">OHLC Bar</option>
+            <option value="line">Line on Close</option>
+            <option value="mountain">Mountain</option>
+            <option value="heikin_ashi">Heikin-Ashi</option>
+            <option value="point_and_figure">Point &amp; Figure</option>
+            <option value="kagi">Kagi</option>
+            <option value="renko">Renko</option>
+            <option value="three_line_break">Three Line Break</option>
+            <option value="price_volume">Price Volume Bars</option>
+            <option value="candle_price_volume">Candle Price Volume</option>
+          </select>
+        </label>
+        <label class="ctl">Scale
+          <select id="chartScale">
+            <option value="linear" selected>Linear</option>
+            <option value="log">Logarithmic</option>
+          </select>
+        </label>
+        <label class="ctl">Bars
+          <select id="chartBars">
+            <option value="90">90 bars</option>
+            <option value="180" selected>180 bars</option>
+            <option value="365">365 bars</option>
+          </select>
+        </label>
+        <button id="chartLoad">Load chart</button>
+        <span id="chartStatus" class="muted" style="font-size:12px"></span>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h2>Indicators <span class="muted">· Sierra Chart + ExoCharts</span></h2>
+      <div class="controls" style="flex-wrap:wrap;gap:8px" id="indicatorToggles"></div>
+    </div>
+
+    <div class="panel">
+      <h2>Drawing Tools <span class="muted">· click tool, then click chart to place points</span></h2>
+      <div class="controls" style="flex-wrap:wrap;gap:6px" id="drawingToolbar"></div>
+      <div id="drawingHint" class="muted" style="font-size:12px;margin-top:8px">
+        Select a drawing tool, then click on the chart to place points.
+      </div>
+    </div>
+
+    <div class="grid2">
+      <div class="panel">
+        <h2>Chart</h2>
+        <canvas id="chartCanvas" style="height:480px"></canvas>
+        <div class="legend" id="chartLegend"></div>
+        <div id="crosshairInfo" class="muted" style="font-size:12px;margin-top:8px;min-height:20px"></div>
+      </div>
+      <div class="panel">
+        <h2>Volume Profile / TPO <span class="muted">· Sierra Chart / ExoCharts</span></h2>
+        <canvas id="profileCanvas" style="height:480px"></canvas>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h2>Drawings <span class="muted">· computed drawing tool results</span></h2>
+      <div id="drawingsList" class="muted" style="font-size:12px">No drawings computed.</div>
+    </div>
+  </div><!-- /view-charts -->
 </main>
 </div><!-- /container -->
 
@@ -1238,8 +1466,8 @@ let selected = "combined";
 const $ = id => document.getElementById(id);
 
 function switchTab(which) {
-  const tabs = { backtest: "tabBacktest", live: "tabLive" };
-  const views = { backtest: "view-backtest", live: "view-live" };
+  const tabs = { backtest: "tabBacktest", live: "tabLive", charts: "tabCharts" };
+  const views = { backtest: "view-backtest", live: "view-live", charts: "view-charts" };
   document.querySelectorAll(".tab").forEach(t => t.classList.remove("active"));
   $(tabs[which]).classList.add("active");
   Object.values(views).forEach(v => $(v).style.display = "none");
@@ -1253,7 +1481,18 @@ function switchTab(which) {
     setupCanvas($("liveChart"));
     if (_liveSessionData) drawLiveChart(_liveSessionData);
   }
+  if (which === "charts") {
+    if (!_chartsLoaded) {
+      _chartsLoaded = true;
+      initCharts();
+    }
+    setupCanvas($("chartCanvas"));
+    setupCanvas($("profileCanvas"));
+    if (CHART_DATA) { drawChart(); drawProfile(); }
+  }
 }
+
+let _chartsLoaded = false;
 
 let _liveLoaded = false;
 
@@ -1287,6 +1526,7 @@ async function init() {
   $("mode").addEventListener("change", toggleMode);
   $("tabBacktest").addEventListener("click", () => switchTab("backtest"));
   $("tabLive").addEventListener("click", () => switchTab("live"));
+  $("tabCharts").addEventListener("click", () => switchTab("charts"));
   setupCanvas($("chart"));
   toggleMode();
   await run();
@@ -1953,6 +2193,740 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
 });
+
+// ===========================================================================
+// Charts tab — Sierra Chart / ExoCharts charting engine
+// ===========================================================================
+let CHART_DATA = null;
+let CHART_TOOLS = null;
+let CHART_INDICATORS = null;
+let activeDrawingTool = null;
+let drawingPoints = [];
+let drawingColors = ["#58a6ff", "#3fb950", "#f85149", "#bc8cff", "#d29922", "#ff7b72"];
+let drawingColorIdx = 0;
+
+const INDICATOR_DEFS = [
+  {id:"vwap", name:"VWAP", color:"#58a6ff"},
+  {id:"vwap_rolling", name:"Rolling VWAP", color:"#ff7b72"},
+  {id:"bollinger_bands", name:"Bollinger Bands", color:"#bc8cff", panel:"indicator"},
+  {id:"macd", name:"MACD", color:"#3fb950", panel:"macd"},
+  {id:"atr", name:"ATR", color:"#d29922", panel:"indicator"},
+  {id:"volume_profile", name:"Volume Profile", color:"#58a6ff", panel:"profile"},
+  {id:"tpo_profile", name:"TPO Profile", color:"#bc8cff", panel:"profile"},
+  {id:"cvd", name:"CVD", color:"#3fb950", panel:"indicator"},
+  {id:"open_interest", name:"Open Interest", color:"#f85149", panel:"indicator"},
+  {id:"net_longs_shorts", name:"Net Longs/Shorts", color:"#d29922", panel:"indicator"},
+  {id:"footprint", name:"Footprint", color:"#58a6ff", panel:"footprint"},
+];
+
+const DRAWING_DEFS = [
+  {id:"trend_line", name:"Trend Line", points:2},
+  {id:"ray", name:"Ray", points:2},
+  {id:"extended_line", name:"Ext. Line", points:2},
+  {id:"horizontal_line", name:"Horizontal", points:1},
+  {id:"vertical_line", name:"Vertical", points:1},
+  {id:"fib_retracement", name:"Fib Retracement", points:2},
+  {id:"fib_fan", name:"Fib Fan", points:2},
+  {id:"gann_fan", name:"Gann Fan", points:2},
+  {id:"pitchfork", name:"Pitchfork", points:3},
+  {id:"rectangle", name:"Rectangle", points:2},
+  {id:"arrow", name:"Arrow", points:2},
+  {id:"text", name:"Text", points:1},
+  {id:"linear_regression", name:"Lin Reg Channel", points:0},
+  {id:"raff_channel", name:"Raff Channel", points:0},
+  {id:"zigzag", name:"Zig-Zag", points:0},
+  {id:"gann_grid", name:"Gann Grid", points:1},
+  {id:"measure", name:"Measure", points:2},
+  {id:"vwap_anchor", name:"Anchor VWAP", points:1},
+  {id:"position_marker", name:"Position", points:1},
+];
+
+function initCharts() {
+  // Populate indicator toggles.
+  const indDiv = $("indicatorToggles");
+  indDiv.innerHTML = INDICATOR_DEFS.map(ind =>
+    `<label class="ctl" style="cursor:pointer">
+       <input type="checkbox" data-ind="${ind.id}" ${ind.panel==="profile"?"disabled":""}> ${esc(ind.name)}
+     </label>`).join("");
+  indDiv.querySelectorAll('input[type=checkbox]').forEach(cb => {
+    cb.addEventListener("change", loadChart);
+  });
+
+  // Populate drawing toolbar.
+  const dtDiv = $("drawingToolbar");
+  dtDiv.innerHTML = DRAWING_DEFS.map((t, i) =>
+    `<button class="draw-tool" data-tool="${t.id}" data-points="${t.points}"
+      style="background:var(--panel2);color:var(--fg);border:1px solid var(--line);
+      padding:5px 12px;border-radius:6px;cursor:pointer;font-size:12px">
+      ${esc(t.name)}
+    </button>`).join("");
+  dtDiv.querySelectorAll(".draw-tool").forEach(btn => {
+    btn.addEventListener("click", () => {
+      if (activeDrawingTool === btn.dataset.tool) {
+        activeDrawingTool = null;
+        drawingPoints = [];
+        updateDrawingHint();
+      } else {
+        activeDrawingTool = btn.dataset.tool;
+        drawingPoints = [];
+        updateDrawingHint();
+      }
+    });
+  });
+
+  // Wire up controls.
+  $("chartLoad").addEventListener("click", loadChart);
+  $("chartTf").addEventListener("change", loadChart);
+  $("chartType").addEventListener("change", loadChart);
+  $("chartScale").addEventListener("change", loadChart);
+
+  // Copy dataset list to chart dataset selector.
+  const dsSel = $("chartDataset");
+  const existing = dsSel.options.length;
+  if (existing === 0) {
+    dsSel.innerHTML = $("dataset").innerHTML;
+  }
+
+  // Canvas interactions.
+  setupChartCanvas();
+  loadChart();
+}
+
+function updateDrawingHint() {
+  const tool = DRAWING_DEFS.find(t => t.id === activeDrawingTool);
+  if (!tool) {
+    $("drawingHint").textContent = "Select a drawing tool, then click on the chart to place points.";
+    return;
+  }
+  const n = tool.points;
+  if (n === 0) {
+    $("drawingHint").textContent = `${tool.name}: click "Load chart" to compute automatically.`;
+  } else {
+    $("drawingHint").textContent = `${tool.name}: click on the chart to place ${n} point(s) (${drawingPoints.length}/${n}).`;
+  }
+}
+
+function setupChartCanvas() {
+  const cv = $("chartCanvas");
+  cv.addEventListener("click", onChartClick);
+  cv.addEventListener("mousemove", onChartMove);
+  cv.addEventListener("mouseleave", () => {
+    $("crosshairInfo").textContent = "";
+  });
+  const pc = $("profileCanvas");
+  // No interactions needed on profile canvas.
+}
+
+async function loadChart() {
+  $("chartStatus").textContent = "loading…";
+  const ds = $("chartDataset").value || "btc";
+  const tf = $("chartTf").value;
+  const ct = $("chartType").value;
+  const sc = $("chartScale").value;
+  const bars = $("chartBars").value;
+
+  // Build indicator parameter.
+  const checked = [...$("indicatorToggles").querySelectorAll('input[type=checkbox]:checked')];
+  const indNames = checked.map(cb => cb.dataset.ind).join(",");
+
+  // Build drawing parameter (auto-compute for tools with 0 points).
+  const drawingParts = [];
+  const priceData = (CHART_DATA && CHART_DATA.prices) || [];
+  if (priceData.length > 0) {
+    const highs = priceData.map(p => p.high);
+    const lows = priceData.map(p => p.low);
+    const maxH = Math.max(...highs);
+    const minL = Math.min(...lows);
+    for (const t of DRAWING_DEFS) {
+      if (t.points === 0 && activeDrawingTool !== t.id) {
+        // Auto-compute tools with no manual points.
+        if (t.id === "linear_regression") drawingParts.push(`linear_regression:20`);
+        else if (t.id === "raff_channel") drawingParts.push(`raff_channel:20`);
+        else if (t.id === "zigzag") drawingParts.push(`zigzag:0.05`);
+      }
+    }
+  }
+  // Add manual drawing specs.
+  for (const dp of drawingPoints) {
+    drawingParts.push(dp);
+  }
+  const drawingParam = drawingParts.join(",");
+
+  try {
+    const params = new URLSearchParams({
+      dataset: ds, tf: tf, chart_type: ct, scale: sc,
+      indicators: indNames, drawings: drawingParam,
+    });
+    const r = await fetch(`/api/chart?${params.toString()}`);
+    const d = await r.json();
+    if (d.error) throw new Error(d.error);
+    CHART_DATA = d;
+    setupCanvas($("chartCanvas"));
+    setupCanvas($("profileCanvas"));
+    drawChart();
+    drawProfile();
+    renderDrawingsList();
+    $("chartStatus").textContent = `${d.bars} bars · ${ct} · ${sc} scale`;
+  } catch (e) {
+    $("chartStatus").textContent = "Error: " + e.message;
+    $("chartStatus").className = "err";
+  }
+}
+
+function onChartClick(e) {
+  if (!activeDrawingTool || !CHART_DATA) return;
+  const cv = $("chartCanvas");
+  const rect = cv.getBoundingClientRect();
+  const x = e.clientX - rect.left;
+  const y = e.clientY - rect.top;
+
+  const tool = DRAWING_DEFS.find(t => t.id === activeDrawingTool);
+  if (!tool) return;
+
+  // Convert click position to bar index and price.
+  const PAD = {l: 60, r: 16, t: 14, b: 26};
+  const W = rect.width, H = rect.height;
+  const n = CHART_DATA.prices.length;
+  if (n === 0) return;
+
+  const barW = (W - PAD.l - PAD.r) / n;
+  const barIdx = Math.floor((x - PAD.l) / barW);
+  if (barIdx < 0 || barIdx >= n) return;
+
+  // Calculate price from y position.
+  const prices = CHART_DATA.prices;
+  const allPrices = prices.flatMap(p => [p.high, p.low]);
+  let lo = Math.min(...allPrices);
+  let hi = Math.max(...allPrices);
+  const range = hi - lo;
+  if (range < 1e-9) { lo -= 1; hi += 1; }
+  const pad = range * 0.05;
+  lo -= pad; hi += pad;
+  const price = hi - (hi - lo) * (y - PAD.t) / (H - PAD.t - PAD.b);
+
+  drawingPoints.push({
+    tool: activeDrawingTool,
+    high: prices[Math.min(barIdx, prices.length-1)].high,
+    low: prices[Math.min(barIdx, prices.length-1)].low,
+    x: barIdx,
+    y: price,
+  });
+
+  updateDrawingHint();
+
+  // If we have enough points, recompute the drawing.
+  if (drawingPoints.length >= tool.points) {
+    loadChart();
+  } else {
+    drawChart();
+  }
+}
+
+function onChartMove(e) {
+  if (!CHART_DATA) return;
+  const cv = $("chartCanvas");
+  const rect = cv.getBoundingClientRect();
+  const x = e.clientX - rect.left;
+  const y = e.clientY - rect.top;
+  const PAD = {l: 60, r: 16, t: 14, b: 26};
+  const W = rect.width, H = rect.height;
+  const n = CHART_DATA.prices.length;
+  if (n === 0) return;
+
+  const barW = (W - PAD.l - PAD.r) / n;
+  const barIdx = Math.floor((x - PAD.l) / barW);
+  if (barIdx < 0 || barIdx >= n) { $("crosshairInfo").textContent = ""; return; }
+
+  const p = CHART_DATA.prices[barIdx];
+  $("crosshairInfo").innerHTML = `Bar ${barIdx}: O ${p.open.toLocaleString(undefined,{maximumFractionDigits:2})} `
+    + `H ${p.high.toLocaleString(undefined,{maximumFractionDigits:2})} `
+    + `L ${p.low.toLocaleString(undefined,{maximumFractionDigits:2})} `
+    + `C ${p.close.toLocaleString(undefined,{maximumFractionDigits:2})} `
+    + `Vol ${p.volume.toLocaleString(undefined,{maximumFractionDigits:0)}`;
+}
+
+function drawChart() {
+  const cv = $("chartCanvas");
+  const ctx = cv.getContext("2d");
+  const dpr = window.devicePixelRatio || 1;
+  const W = cv.width / dpr;
+  const H = cv.height / dpr;
+  ctx.clearRect(0, 0, W, H);
+  ctx.save();
+  ctx.scale(dpr, dpr);
+  const W2 = W / dpr;
+  const H2 = H / dpr;
+
+  if (!CHART_DATA || !CHART_DATA.prices.length) {
+    ctx.fillStyle = "#8b949e";
+    ctx.font = "14px sans-serif";
+    ctx.fillText("Click 'Load chart' to fetch data", W2 / 2, H2 / 2);
+    ctx.restore();
+    return;
+  }
+
+  const prices = CHART_DATA.prices;
+  const chartData = CHART_DATA.chart_data;
+  const ct = CHART_DATA.chart_type;
+  const PAD = {l: 60, r: 16, t: 14, b: 26};
+  const n = prices.length;
+  const plotW = W2 - PAD.l - PAD.r;
+  const plotH = H2 - PAD.t - PAD.b;
+
+  // Y range
+  let lo = Math.min(...prices.map(p => p.low));
+  let hi = Math.max(...prices.map(p => p.high));
+  const range = hi - lo;
+  if (range < 1e-9) { lo -= 1; hi += 1; }
+  const pad = range * 0.05;
+  lo -= pad; hi += pad;
+
+  const x = i => PAD.l + plotW * (i / Math.max(n - 1, 1));
+  const yp = p => H2 - PAD.b - plotH * ((p - lo) / Math.max(hi - lo, 1e-9));
+
+  // Grid
+  ctx.strokeStyle = "#2d333b";
+  ctx.fillStyle = "#8b949e";
+  ctx.font = "10px sans-serif";
+  ctx.lineWidth = 1;
+  for (let g = 0; g <= 5; g++) {
+    const yy = PAD.t + plotH * g / 5;
+    ctx.beginPath();
+    ctx.moveTo(PAD.l, yy); ctx.lineTo(W2 - PAD.r, yy);
+    ctx.stroke();
+    const val = hi - (hi - lo) * g / 5;
+    ctx.textAlign = "right";
+    ctx.fillText(val.toLocaleString(undefined, {maximumFractionDigits: 0}), PAD.l - 6, yy + 3);
+  }
+  // X labels
+  ctx.textAlign = "center";
+  for (let k = 0; k <= 5; k++) {
+    const i = Math.min(n - 1, Math.round(n * k / 5));
+    const dt = new Date(prices[i].date);
+    ctx.fillText(dt.toLocaleDateString(undefined, {month:"short", day:"numeric"}), x(i), H2 - PAD.b + 14);
+  }
+
+  // Draw chart type
+  const barW = plotW / n;
+  if (ct === "candlestick" || ct === "candle_price_volume") {
+    for (let i = 0; i < n; i++) {
+      const p = chartData[i];
+      const bullish = p.close >= p.open;
+      ctx.strokeStyle = bullish ? "#3fb950" : "#f85149";
+      ctx.fillStyle = bullish ? "#3fb950" : "#f85149";
+      const xx = x(i);
+      // Wick
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(xx, yp(p.high));
+      ctx.lineTo(xx, yp(p.low));
+      ctx.stroke();
+      // Body
+      const bodyTop = yp(Math.max(p.open, p.close));
+      const bodyBot = yp(Math.min(p.open, p.close));
+      const bodyW = Math.max(barW * 0.6, 1);
+      ctx.fillRect(xx - bodyW / 2, bodyTop, bodyW, Math.max(bodyBot - bodyTop, 1));
+      // Volume sub-bar for candle_price_volume
+      if (ct === "candle_price_volume" && p.volume) {
+        const volMax = Math.max(...prices.map(p => p.volume || 0));
+        const volH = (p.volume / volMax) * plotH * 0.15;
+        ctx.fillStyle = bullish ? "#3fb95055" : "#f8514955";
+        ctx.fillRect(xx - bodyW / 2, H2 - PAD.b - volH, bodyW, volH);
+      }
+    }
+  } else if (ct === "ohlc_bar" || ct === "price_volume") {
+    for (let i = 0; i < n; i++) {
+      const p = chartData[i];
+      const bullish = p.close >= p.open;
+      ctx.strokeStyle = bullish ? "#3fb950" : "#f85149";
+      ctx.fillStyle = bullish ? "#3fb950" : "#f85149";
+      const xx = x(i);
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(xx, yp(p.high));
+      ctx.lineTo(xx, yp(p.low));
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(xx - barW * 0.4, yp(p.open));
+      ctx.lineTo(xx + barW * 0.4, yp(p.open));
+      ctx.moveTo(xx - barW * 0.4, yp(p.close));
+      ctx.lineTo(xx + barW * 0.4, yp(p.close));
+      ctx.stroke();
+      if (ct === "price_volume" && p.volume) {
+        const volMax = Math.max(...prices.map(p => p.volume || 0));
+        const volH = (p.volume / volMax) * plotH * 0.15;
+        ctx.fillStyle = bullish ? "#3fb95055" : "#f8514955";
+        ctx.fillRect(xx - barW * 0.4, H2 - PAD.b - volH, barW * 0.8, volH);
+      }
+    }
+  } else if (ct === "line" || ct === "mountain") {
+    ctx.strokeStyle = "#58a6ff";
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    for (let i = 0; i < n; i++) {
+      const xx = x(i), yy = yp(chartData[i].value || chartData[i].close);
+      if (i === 0) ctx.moveTo(xx, yy); else ctx.lineTo(xx, yy);
+    }
+    ctx.stroke();
+    if (ct === "mountain") {
+      ctx.lineTo(x(n - 1), H2 - PAD.b);
+      ctx.lineTo(x(0), H2 - PAD.b);
+      ctx.closePath();
+      ctx.fillStyle = "#58a6ff22";
+      ctx.fill();
+    }
+  } else if (ct === "heikin_ashi") {
+    for (let i = 0; i < n; i++) {
+      const p = chartData[i];
+      const bullish = p.close >= p.open;
+      ctx.strokeStyle = bullish ? "#3fb950" : "#f85149";
+      ctx.fillStyle = bullish ? "#3fb950" : "#f85149";
+      const xx = x(i);
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(xx, yp(p.high));
+      ctx.lineTo(xx, yp(p.low));
+      ctx.stroke();
+      const bodyTop = yp(Math.max(p.open, p.close));
+      const bodyBot = yp(Math.min(p.open, p.close));
+      const bodyW = Math.max(barW * 0.6, 1);
+      ctx.fillRect(xx - bodyW / 2, bodyTop, bodyW, Math.max(bodyBot - bodyTop, 1));
+    }
+  } else if (ct === "point_and_figure") {
+    // Render as X/O columns
+    ctx.font = "9px sans-serif";
+    for (let i = 0; i < n; i++) {
+      const p = chartData[i];
+      const xx = x(i);
+      ctx.fillStyle = "#3fb950";
+      for (const up of p.ups || []) {
+        ctx.fillText("X", xx - 4, yp(up) + 3);
+      }
+      ctx.fillStyle = "#f85149";
+      for (const dn of p.downs || []) {
+        ctx.fillText("O", xx - 4, yp(dn) + 3);
+      }
+    }
+  } else if (ct === "kagi") {
+    for (let i = 0; i < n; i++) {
+      const p = chartData[i];
+      const bullish = p.direction > 0;
+      ctx.strokeStyle = bullish ? "#3fb950" : "#f85149";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(x(i), yp(p.low));
+      ctx.lineTo(x(i), yp(p.high));
+      ctx.stroke();
+    }
+  } else if (ct === "renko") {
+    for (let i = 0; i < n; i++) {
+      const p = chartData[i];
+      const bullish = p.direction === "up";
+      ctx.fillStyle = bullish ? "#3fb95088" : "#f8514988";
+      ctx.strokeStyle = bullish ? "#3fb950" : "#f85149";
+      ctx.lineWidth = 1;
+      const xx = x(i);
+      const bodyTop = yp(p.close);
+      const bodyBot = yp(p.open);
+      ctx.fillRect(xx - barW * 0.6, bodyTop, barW * 1.2, Math.max(bodyBot - bodyTop, 1));
+      ctx.strokeRect(xx - barW * 0.6, bodyTop, barW * 1.2, Math.max(bodyBot - bodyTop, 1));
+    }
+  } else if (ct === "three_line_break") {
+    for (let i = 0; i < n; i++) {
+      const p = chartData[i];
+      const lines = p.lines || [];
+      for (const line of lines) {
+        const bullish = line.direction === "up";
+        ctx.strokeStyle = bullish ? "#3fb950" : "#f85149";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(x(i), yp(line.low));
+        ctx.lineTo(x(i), yp(line.high));
+        ctx.stroke();
+      }
+    }
+  }
+
+  // Draw VWAP and indicators on the chart
+  if (CHART_DATA.indicators) {
+    for (const [name, data] of Object.entries(CHART_DATA.indicators)) {
+      if (name === "volume_profile" || name === "tpo_profile" || name === "footprint") continue;
+      if (!data || !data.length) continue;
+      const def = INDICATOR_DEFS.find(d => d.id === name);
+      if (!def || def.panel === "profile" || def.panel === "footprint" || def.panel === "macd") continue;
+
+      ctx.strokeStyle = def.color || "#58a6ff";
+      ctx.lineWidth = 1.2;
+      if (name === "vwap" || name === "vwap_rolling") {
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        let started = false;
+        for (let i = 0; i < data.length; i++) {
+          if (data[i].vwap == null) continue;
+          const xx = x(i), yy = yp(data[i].vwap);
+          if (!started) { ctx.moveTo(xx, yy); started = true; } else ctx.lineTo(xx, yy);
+        }
+        ctx.stroke();
+        ctx.setLineDash([]);
+      } else if (name === "bollinger_bands") {
+        ctx.setLineDash([3, 3]);
+        for (const key of ["upper", "lower", "mid"]) {
+          ctx.strokeStyle = key === "mid" ? "#bc8cff88" : def.color;
+          ctx.beginPath();
+          let started = false;
+          for (let i = 0; i < data.length; i++) {
+            const v = data[i][key];
+            if (v == null) continue;
+            const xx = x(i), yy = yp(v);
+            if (!started) { ctx.moveTo(xx, yy); started = true; } else ctx.lineTo(xx, yy);
+          }
+          ctx.stroke();
+        }
+        ctx.setLineDash([]);
+      } else if (name === "cvd") {
+        ctx.strokeStyle = def.color;
+        ctx.beginPath();
+        for (let i = 0; i < data.length; i++) {
+          if (data[i].cvd == null) continue;
+          // Scale CVD to price axis roughly
+          const v = data[i].cvd;
+          const lo_cvd = Math.min(...data.map(d => d.cvd || 0));
+          const hi_cvd = Math.max(...data.map(d => d.cvd || 0));
+          const scaled = lo + (hi - lo) * ((v - lo_cvd) / Math.max(hi_cvd - lo_cvd, 1));
+          const xx = x(i), yy = yp(scaled);
+          if (i === 0) ctx.moveTo(xx, yy); else ctx.lineTo(xx, yy);
+        }
+        ctx.stroke();
+      }
+    }
+  }
+
+  // Draw manual drawings
+  if (CHART_DATA.drawings) {
+    for (const dr of CHART_DATA.drawings) {
+      if (dr.error) continue;
+      const color = drawingColors[drawingColorIdx % drawingColors.length];
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.2;
+      if (dr.tool === "fib_retracement") {
+        ctx.setLineDash([4, 3]);
+        for (const lvl of dr.data) {
+          const yy = yp(lvl.price);
+          ctx.beginPath();
+          ctx.moveTo(PAD.l, yy); ctx.lineTo(W2 - PAD.r, yy);
+          ctx.stroke();
+          ctx.fillStyle = color;
+          ctx.font = "9px sans-serif"; ctx.textAlign = "left";
+          ctx.fillText(lvl.ratio.toFixed(3), PAD.l + 2, yy - 2);
+        }
+        ctx.setLineDash([]);
+      } else if (dr.tool === "gann_fan" || dr.tool === "fib_fan") {
+        ctx.setLineDash([3, 3]);
+        for (const line of dr.data) {
+          ctx.beginPath();
+          ctx.moveTo(PAD.l, yp(line.intercept));
+          ctx.lineTo(W2 - PAD.r, yp(line.intercept + line.slope * (W2 - PAD.l - PAD.r)));
+          ctx.stroke();
+        }
+        ctx.setLineDash([]);
+      } else if (dr.tool === "zigzag") {
+        ctx.strokeStyle = "#d29922";
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        let started = false;
+        for (const pt of dr.data) {
+          const xx = x(pt.index), yy = yp(pt.price);
+          if (!started) { ctx.moveTo(xx, yy); started = true; } else ctx.lineTo(xx, yy);
+        }
+        ctx.stroke();
+        for (const pt of dr.data) {
+          ctx.fillStyle = pt.type === "peak" ? "#f85149" : "#3fb950";
+          ctx.beginPath(); ctx.arc(x(pt.index), yp(pt.price), 3, 0, 7); ctx.fill();
+        }
+      } else if (dr.tool === "linear_regression" || dr.tool === "raff_channel") {
+        ctx.setLineDash([3, 3]);
+        const midColor = dr.tool === "linear_regression" ? "#58a6ff" : "#bc8cff";
+        for (const key of ["upper", "mid", "lower"]) {
+          ctx.strokeStyle = key === "mid" ? midColor : "#58a6ff55";
+          ctx.lineWidth = key === "mid" ? 1.5 : 1;
+          ctx.beginPath();
+          let started = false;
+          for (let i = 0; i < dr.data.length; i++) {
+            const v = dr.data[i][key];
+            if (v == null) continue;
+            const xx = x(i), yy = yp(v);
+            if (!started) { ctx.moveTo(xx, yy); started = true; } else ctx.lineTo(xx, yy);
+          }
+          ctx.stroke();
+        }
+        ctx.setLineDash([]);
+      }
+    }
+  }
+
+  // Draw in-progress manual drawing points
+  if (activeDrawingTool && drawingPoints.length > 0) {
+    ctx.fillStyle = "#d29922";
+    for (const dp of drawingPoints) {
+      ctx.beginPath();
+      ctx.arc(x(dp.x), yp(dp.y), 4, 0, 7);
+      ctx.fill();
+    }
+  }
+
+  // Legend
+  const legendItems = [];
+  legendItems.push(`<span class="lg-new">${esc(CHART_DATA.chart_type)}</span>`);
+  if (CHART_DATA.indicators) {
+    for (const name of Object.keys(CHART_DATA.indicators)) {
+      const def = INDICATOR_DEFS.find(d => d.id === name);
+      if (def && def.panel !== "profile" && def.panel !== "footprint" && def.panel !== "macd") {
+        legendItems.push(`<span style="color:${def.color}">${esc(def.name)}</span>`);
+      }
+    }
+  }
+  $("chartLegend").innerHTML = legendItems.join("");
+
+  ctx.restore();
+}
+
+function drawProfile() {
+  const cv = $("profileCanvas");
+  const ctx = cv.getContext("2d");
+  const dpr = window.devicePixelRatio || 1;
+  const W = cv.width / dpr;
+  const H = cv.height / dpr;
+  ctx.clearRect(0, 0, W, H);
+  ctx.save();
+  ctx.scale(dpr, dpr);
+  const W2 = W / dpr;
+  const H2 = H / dpr;
+  const PAD = {l: 50, r: 16, t: 14, b: 26};
+
+  if (!CHART_DATA || !CHART_DATA.indicators) {
+    ctx.fillStyle = "#8b949e";
+    ctx.font = "13px sans-serif";
+    ctx.fillText("Enable Volume Profile or TPO Profile in indicators", W2 / 2, H2 / 2);
+    ctx.restore();
+    return;
+  }
+
+  // Check for volume profile or TPO
+  const vp = CHART_DATA.indicators["volume_profile"];
+  const tpo = CHART_DATA.indicators["tpo_profile"];
+
+  if (vp && vp.bins) {
+    drawVolumeProfile(ctx, W2, H2, PAD, vp, "Volume");
+  } else if (tpo && tpo.bins) {
+    drawVolumeProfile(ctx, W2, H2, PAD, tpo, "TPO");
+  } else {
+    ctx.fillStyle = "#8b949e";
+    ctx.font = "13px sans-serif";
+    ctx.fillText("Enable Volume Profile or TPO Profile in indicators", W2 / 2, H2 / 2);
+  }
+  ctx.restore();
+}
+
+function drawVolumeProfile(ctx, W, H, PAD, profile, label) {
+  const bins = profile.bins;
+  const values = bins.map(b => b.volume != null ? b.volume : b.tpo);
+  const maxVal = Math.max(...values);
+  const prices = bins.map(b => b.price);
+  const lo = Math.min(...prices);
+  const hi = Math.max(...prices);
+  const range = hi - lo;
+  if (range < 1e-9) return;
+
+  const plotW = W - PAD.l - PAD.r;
+  const plotH = H - PAD.t - PAD.b;
+
+  // Y axis = price, X axis = volume
+  ctx.strokeStyle = "#2d333b";
+  ctx.fillStyle = "#8b949e";
+  ctx.font = "10px sans-serif";
+  ctx.lineWidth = 1;
+
+  // Price grid
+  for (let g = 0; g <= 5; g++) {
+    const yy = PAD.t + plotH * g / 5;
+    ctx.beginPath();
+    ctx.moveTo(PAD.l, yy); ctx.lineTo(W - PAD.r, yy);
+    ctx.stroke();
+    const val = hi - (hi - lo) * g / 5;
+    ctx.textAlign = "right";
+    ctx.fillText(val.toLocaleString(undefined, {maximumFractionDigits: 0}), PAD.l - 6, yy + 3);
+  }
+
+  // Draw bars
+  const barH = plotH / bins.length;
+  for (let i = 0; i < bins.length; i++) {
+    const v = values[i];
+    const barW = (v / maxVal) * plotW;
+    const yy = PAD.t + i * barH;
+    ctx.fillStyle = `rgba(88,166,255,${0.3 + 0.7 * (v / maxVal)})`;
+    ctx.fillRect(PAD.l, yy, barW, Math.max(barH - 0.5, 0.5));
+  }
+
+  // POC line
+  if (profile.poc) {
+    const pocY = PAD.t + plotH * (1 - (profile.poc - lo) / range);
+    ctx.strokeStyle = "#d29922";
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([4, 3]);
+    ctx.beginPath();
+    ctx.moveTo(PAD.l, pocY); ctx.lineTo(W - PAD.r, pocY);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = "#d29922";
+    ctx.font = "9px sans-serif"; ctx.textAlign = "left";
+    ctx.fillText("POC " + profile.poc.toLocaleString(undefined, {maximumFractionDigits: 0}), PAD.l + 4, pocY - 4);
+  }
+
+  // Value area
+  if (profile.value_area && profile.value_area.high) {
+    const vaLo = profile.value_area.low;
+    const vaHi = profile.value_area.high;
+    const vaY1 = PAD.t + plotH * (1 - (vaHi - lo) / range);
+    const vaY2 = PAD.t + plotH * (1 - (vaLo - lo) / range);
+    ctx.fillStyle = "rgba(63,185,80,0.1)";
+    ctx.fillRect(PAD.l, vaY1, plotW, vaY2 - vaY1);
+    ctx.strokeStyle = "#3fb95055";
+    ctx.strokeRect(PAD.l, vaY1, plotW, vaY2 - vaY1);
+  }
+
+  // Labels
+  ctx.fillStyle = "#8b949e";
+  ctx.textAlign = "center";
+  ctx.fillText(label + " Profile", W / 2, H - 8);
+  ctx.textAlign = "left";
+  ctx.fillText("Vol →", PAD.l, H - 8);
+}
+
+function renderDrawingsList() {
+  if (!CHART_DATA || !CHART_DATA.drawings) {
+    $("drawingsList").textContent = "No drawings computed.";
+    return;
+  }
+  if (!CHART_DATA.drawings.length) {
+    $("drawingsList").textContent = "No drawings computed. Select drawing tools above.";
+    return;
+  }
+  $("drawingsList").innerHTML = CHART_DATA.drawings.map(dr => {
+    if (dr.error) return `<div class="muted" style="color:var(--red)">${esc(dr.tool)}: ${esc(dr.error)}</div>`;
+    let info = `<div><b style="color:var(--blue)">${esc(dr.tool)}</b>`;
+    if (dr.tool === "fib_retracement") {
+      info += ` · levels: ${dr.data.map(d => d.ratio.toFixed(3)).join(", ")}`;
+    } else if (dr.tool === "gann_fan" || dr.tool === "fib_fan") {
+      info += ` · ${dr.data.length} lines`;
+    } else if (dr.tool === "zigzag") {
+      info += ` · ${dr.data.length} turning points`;
+    } else if (dr.tool === "linear_regression" || dr.tool === "raff_channel") {
+      info += ` · ${dr.data.length} bars`;
+    }
+    info += `</div>`;
+    return info;
+  }).join("");
+}
 
 init();
 </script>
