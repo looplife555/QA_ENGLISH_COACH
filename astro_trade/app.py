@@ -2443,7 +2443,7 @@ function onChartMove(e) {
     + `H ${p.high.toLocaleString(undefined,{maximumFractionDigits:2})} `
     + `L ${p.low.toLocaleString(undefined,{maximumFractionDigits:2})} `
     + `C ${p.close.toLocaleString(undefined,{maximumFractionDigits:2})} `
-    + `Vol ${p.volume.toLocaleString(undefined,{maximumFractionDigits:0)}`;
+    + `Vol ${p.volume.toLocaleString(undefined,{maximumFractionDigits:0})}`;
 }
 
 function drawChart() {

@@ -3,6 +3,10 @@ __pycache__/
 *.pyc
 .venv/
 venv/
+.venv-windows/
+build/
+dist/
+*.spec
 
 # AstroTrade uploads and runtime data
 data/uploads/
