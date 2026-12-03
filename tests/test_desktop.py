@@ -8,7 +8,8 @@ import unittest
 from urllib.error import HTTPError
 from urllib.request import HTTPCookieProcessor, Request, build_opener
 
-from desktop_astro_trade import LocalServer
+from desktop_astro_trade import LocalServer, configure_data_directory
+from unittest.mock import patch
 from astro_trade.app import app
 
 
@@ -53,6 +54,16 @@ class DesktopServerTests(unittest.TestCase):
                 self.assertEqual(response.status, 200)
         finally:
             second.close()
+
+    def test_data_directory_is_writable_and_independent_of_bundle(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.dict(os.environ, {"LOCALAPPDATA": directory}, clear=True):
+                base = configure_data_directory()
+                self.assertEqual(base, Path(directory) / "AstroTrade")
+                self.assertEqual(os.environ["ASTRO_CACHE_DIR"], str(base / "cache"))
+                self.assertEqual(os.environ["ASTRO_UPLOAD_DIR"], str(base / "uploads"))
+                (base / "test.txt").write_text("ok", encoding="utf-8")
+                self.assertEqual((base / "test.txt").read_text(encoding="utf-8"), "ok")
 
     def test_dashboard_javascript_parses(self):
         node = shutil.which("node")
