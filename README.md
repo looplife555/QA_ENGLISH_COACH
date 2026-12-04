@@ -8,5 +8,10 @@ QA_ENGLISH_COACH - AI English coach (SpeakUp) web app.
   — an experimental lab of crypto trading strategies built on financial
   astrology concepts (lunar cycles, retrogrades, planetary aspects, eclipses,
   natal-chart transits), with a FastAPI dashboard and a backtest engine.
-  See [Windows desktop instructions](WINDOWS_DESKTOP.md) for the Windows build.
+  See the [Windows](WINDOWS_DESKTOP.md) and experimental [macOS](MACOS_DESKTOP.md)
+  desktop build instructions, [order-flow documentation](ORDERFLOW.md) for
+  calculations and limitations, [workspace instructions](WORKSPACES.md), and
+  [free market-data source details](FREE_MARKET_DATA.md),
+  [footprint chart controls and limitations](FOOTPRINT.md), and the
+  [MarketTrace feature catalog and MCP API notes](MARKETTRACE.md).
 

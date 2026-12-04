@@ -216,6 +216,7 @@ astro_trade/
   engine.py       backtest engine and performance metrics
   data.py         CSV loader + synthetic price series (multi-timeframe) + live dataset registry
   live.py         live data sources: Binance public klines + Nitya Panchangam daily panchang (no API keys)
+  markettrace.py  MarketTrace agent-feed client (read-only MCP; bearer from env, attribution required)
   app.py          FastAPI dashboard (self-contained HTML/JS)
 run_astro_trade.py  entry point (port 8100, override with ASTRO_PORT)
 backtest_tf.py      multi-timeframe BTC/USD backtest CLI
@@ -231,9 +232,10 @@ CSV:
 - **Prices — Binance public market data** (`data-api.binance.vision`):
   real BTC/USDT and ETH/USDT OHLCV klines at 1d/4h/1h, no account or
   API key required. Pick "BTC/USDT live (Binance, no key)" or
-  "ETH/USDT live (Binance, no key)" in the dataset selector. If the
-  network is down, the backtest transparently falls back to the seeded
-  synthetic series so it never breaks.
+  "ETH/USDT live (Binance, no key)" in the dataset selector. If no feed
+  is reachable, backtests on live datasets return an explicit error
+  instead of substituting synthetic prices, and chart/direction panels
+  fall back to a series labelled "synthetic (offline fallback)".
 - **Daily Panchang — Nitya Panchangam** (`nityapanchangam.com`): free,
   no signup, CC-BY (attribution required), 1000 requests/day. Provides
   the daily Hindu calendar the Vedic strategies are built around -
@@ -246,3 +248,28 @@ CSV:
 The built-in `ephemeris.py` still computes all planetary positions
 locally (PyEphem) for the strategies - the panchang API is an extra
 reference layer for daily predictions and muhurta timing.
+
+## MarketTrace feed (read-only MCP, markettrace.ai)
+
+The **MarketTrace** tab reads MarketTrace's free, read-only MCP server
+(`https://api.markettrace.ai/mcp`, registry `ai.markettrace/agent-feed`)
+for cross-exchange perps microstructure: market state, funding
+percentile, executed liquidations and volume-profile levels for nine
+assets across Binance, Bybit, OKX and Hyperliquid.
+
+- Enable it by completing MarketTrace's OAuth sign-in (email magic link,
+  see <https://markettrace.ai/agents>) and exporting the resulting token
+  as the `MARKETTRACE_BEARER` environment variable before starting the
+  app. The token is read at call time, never stored in the app,
+  workspaces or logs, and is never requested in chat.
+- The client spaces calls (2 s, 6 s for heavier tools) and caches for
+  30 s to respect the documented per-account rate limits; results always
+  carry the MarketTrace source label (their terms require attribution —
+  data must not be presented as our own feed).
+- Without a bearer the endpoints return an honest `not_configured`
+  error; synthetic numbers are never substituted.
+- Endpoints: `/api/markettrace/status`, `/api/markettrace/market-state`,
+  `/api/markettrace/funding`, `/api/markettrace/liquidations`,
+  `/api/markettrace/volume-profile`.
+- Full feature catalog, free/Pro split, tool contract and verification
+  limits: [MARKETTRACE.md](MARKETTRACE.md).
