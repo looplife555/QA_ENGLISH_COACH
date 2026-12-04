@@ -1,4 +1,4 @@
-"""AstroTrade Windows desktop launcher.
+"""AstroTrade Windows and macOS desktop launcher.
 
 The UI is the existing dashboard in a WebView2 window. Its FastAPI server is
 private to this machine and exists only for the lifetime of the window.
@@ -18,10 +18,15 @@ from urllib.parse import parse_qs
 
 def configure_data_directory() -> Path:
     """Keep mutable files out of a frozen bundle and protected install folders."""
-    base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".astrotrade") / "AstroTrade"
+    if sys.platform == "darwin":
+        root = Path.home() / "Library" / "Application Support"
+    else:
+        root = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".astrotrade")
+    base = root / "AstroTrade"
     base.mkdir(parents=True, exist_ok=True)
     os.environ.setdefault("ASTRO_UPLOAD_DIR", str(base / "uploads"))
     os.environ.setdefault("ASTRO_CACHE_DIR", str(base / "cache"))
+    os.environ.setdefault("ASTRO_WORKSPACE_DIR", str(base / "workspaces"))
     return base
 
 
@@ -110,6 +115,83 @@ class LocalServer:
         self.socket.close()
 
 
+class DesktopWorkspaceAPI:
+    """Narrow JS bridge: only opens a new local AstroTrade window."""
+    def __init__(self, webview, server):
+        self._webview = webview
+        self._server = server
+
+    def open_workspace(self, workspace_id):
+        import re
+        if not isinstance(workspace_id, str) or not re.fullmatch(r'[a-z0-9-]{1,64}', workspace_id):
+            raise ValueError('Invalid workspace ID')
+        window = self._webview.create_window(
+            'AstroTrade workspace', f'{self._server.url}#workspace={workspace_id}',
+            width=1200, height=850, min_size=(900, 600), js_api=self)
+        if window is None:
+            raise RuntimeError('Could not open workspace window')
+        return True
+
+
+def run_smoke_checks(server):
+    """Exercise packaged imports and offline feature endpoints.
+
+    Every check works without internet access, so a build machine can
+    verify the frozen bundle contains the whole dashboard — charts,
+    backtest engine, workspaces, MarketTrace status, order-flow modules —
+    not just the launcher.
+    """
+    import json
+    from http.cookiejar import CookieJar
+    from urllib.request import HTTPCookieProcessor, build_opener
+
+    # These modules must be importable from the frozen bundle.
+    import astro_trade.charting
+    import astro_trade.data
+    import astro_trade.engine
+    import astro_trade.free_market_data
+    import astro_trade.indicators
+    import astro_trade.live
+    import astro_trade.markettrace
+    import astro_trade.orderflow
+    import astro_trade.profiles
+    import astro_trade.strategies
+    import astro_trade.workspaces
+
+    client = build_opener(HTTPCookieProcessor(CookieJar()))
+    base = f"http://127.0.0.1:{server.port}"
+    with client.open(server.url, timeout=10) as response:
+        if b"AstroTrade" not in response.read():
+            raise RuntimeError("Desktop dashboard did not load.")
+
+    # Offline feature endpoints (key presence, not truthiness: some are
+    # legitimately empty before any data is loaded).
+    checks = {
+        "/api/chart/types": "chart_types",
+        "/api/datasets": "datasets",
+        "/api/calendar?days=5": "events",
+        "/api/markettrace/status": "configured",
+        "/api/workspaces": "workspaces",
+    }
+    for path, key in checks.items():
+        with client.open(base + path, timeout=10) as response:
+            data = json.load(response)
+        if key not in data:
+            raise RuntimeError(f"Desktop endpoint {path} did not return {key!r}.")
+
+    # Backtest engine + strategies on the offline synthetic dataset.
+    with client.open(
+        base + "/api/backtest?dataset=btc&mode=historical"
+               "&start=2024-01-01&end=2024-02-01", timeout=30) as response:
+        if "report" not in json.load(response):
+            raise RuntimeError("Desktop backtest API did not load.")
+
+    # Chart transformations (renko/heikin-ashi/... live in charting.py).
+    with client.open(base + "/api/chart?dataset=btc&bars=30", timeout=20) as response:
+        if not json.load(response).get("chart_data"):
+            raise RuntimeError("Desktop chart data API did not load.")
+
+
 def main():
     data_dir = configure_data_directory()
     # Imports must happen after configuring writable runtime paths.
@@ -120,22 +202,13 @@ def main():
     try:
         server.start()
         if "--smoke-test" in sys.argv:
-            # Exercise packaged imports, the local server, authentication and API.
-            import json
-            from http.cookiejar import CookieJar
-            from urllib.request import HTTPCookieProcessor, build_opener
-            client = build_opener(HTTPCookieProcessor(CookieJar()))
-            with client.open(server.url, timeout=10) as response:
-                if b"AstroTrade" not in response.read():
-                    raise RuntimeError("Desktop dashboard did not load.")
-            with client.open(f"http://127.0.0.1:{server.port}/api/chart/types", timeout=10) as response:
-                if not json.load(response).get("chart_types"):
-                    raise RuntimeError("Desktop chart API did not load.")
+            run_smoke_checks(server)
             return
+        bridge = DesktopWorkspaceAPI(webview, server)
         webview.create_window("AstroTrade", server.url, width=1440, height=900,
-                              min_size=(900, 600))
-        webview.start(gui="edgechromium", private_mode=False,
-                      storage_path=str(data_dir / "webview"))
+                              min_size=(900, 600), js_api=bridge)
+        gui = "edgechromium" if sys.platform == "win32" else None
+        webview.start(gui=gui, private_mode=False, storage_path=str(data_dir / "webview"))
     finally:
         server.close()
 
@@ -153,5 +226,6 @@ if __name__ == "__main__":
         main()
     except Exception as exc:
         if "--smoke-test" not in sys.argv:
-            show_error(f"{exc}\n\nMake sure Microsoft Edge WebView2 Runtime is installed.")
+            hint = "\n\nMake sure Microsoft Edge WebView2 Runtime is installed." if sys.platform == "win32" else ""
+            show_error(f"{exc}{hint}")
         raise

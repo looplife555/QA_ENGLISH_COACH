@@ -658,9 +658,20 @@ def compute_macd(prices: list[float], fast: int = 12, slow: int = 26,
 
 def compute_atr(prices: list[dict], period: int = 14) -> list[float]:
     """Average True Range (Sierra Chart)."""
-    from .indicators import atr
-    closes = [p["close"] for p in prices]
-    return atr(closes, period)
+    if period < 1:
+        raise ValueError("ATR period must be positive")
+    true_ranges = []
+    for i, bar in enumerate(prices):
+        high, low = bar["high"], bar["low"]
+        prev = prices[i - 1]["close"] if i else bar["close"]
+        true_ranges.append(max(high - low, abs(high - prev), abs(low - prev)))
+    # Wilder smoothing seeded with the first period's average true range.
+    result = [0.0] * len(prices)
+    if len(prices) >= period:
+        result[period - 1] = sum(true_ranges[:period]) / period
+        for i in range(period, len(prices)):
+            result[i] = (result[i - 1] * (period - 1) + true_ranges[i]) / period
+    return result
 
 
 def compute_volume_profile(prices: list[dict], num_bins: int = 50,
@@ -688,7 +699,7 @@ def compute_volume_profile(prices: list[dict], num_bins: int = 50,
     for p in prices:
         close = p["close"]
         vol = p.get("volume", 0)
-        idx = int((close - total_low) / bin_size)
+        idx = min(num_bins - 1, int((close - total_low) / bin_size))
         if 0 <= idx < num_bins:
             bins[idx]["volume"] += vol
 
@@ -754,7 +765,7 @@ def compute_tpo_profile(prices: list[dict], tpo_per_bar: int = 1,
     for p in prices:
         # Count each bar as tpo_per_bar units of time at the close
         close = p["close"]
-        idx = int((close - total_low) / bin_size)
+        idx = min(num_bins - 1, int((close - total_low) / bin_size))
         if 0 <= idx < num_bins:
             bins[idx]["tpo"] += tpo_per_bar
 
@@ -1016,10 +1027,10 @@ INDICATORS = [
     {"id": "atr", "name": "Average True Range", "source": "Sierra Chart"},
     {"id": "volume_profile", "name": "Volume Profile", "source": "Sierra Chart / ExoCharts"},
     {"id": "tpo_profile", "name": "TPO / Market Profile", "source": "Sierra Chart / ExoCharts"},
-    {"id": "cvd", "name": "CVD (Cumulative Volume Delta)", "source": "ExoCharts"},
-    {"id": "open_interest", "name": "Open Interest", "source": "ExoCharts"},
-    {"id": "net_longs_shorts", "name": "Net Longs / Shorts", "source": "ExoCharts"},
-    {"id": "footprint", "name": "Footprint", "source": "ExoCharts"},
+    {"id": "cvd", "name": "CVD (candle estimate)", "source": "Synthetic estimate"},
+    {"id": "open_interest", "name": "Open Interest (simulated)", "source": "Synthetic estimate"},
+    {"id": "net_longs_shorts", "name": "Net Longs / Shorts (simulated)", "source": "Synthetic estimate"},
+    {"id": "footprint", "name": "Footprint (candle estimate)", "source": "Synthetic estimate"},
 ]
 
 SCALE_TYPES = [

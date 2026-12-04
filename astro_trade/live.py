@@ -725,14 +725,14 @@ def fetch_historical_bybit(symbol: str, tf: str, start: datetime,
 
 
 def fetch_historical_series(dataset_id: str, tf: str, start: datetime,
-                            end: datetime) -> list[dict]:
+                            end: datetime, *, allow_synthetic: bool = True) -> list[dict]:
     """Fetch historical data for a date range with multi-source fallback.
 
     Tries Binance → Bybit → OKX → synthetic. Returns sorted points.
     """
     coin = LIVE_COINS.get(dataset_id)
     if coin is None:
-        return synthetic_series_tf(tf, days=30, seed=11)
+        return synthetic_series_tf(tf, days=30, seed=11) if allow_synthetic else []
 
     # 1. Binance (primary, best pagination)
     live = fetch_historical_binance(coin["symbol"], tf, start, end)
@@ -752,7 +752,9 @@ def fetch_historical_series(dataset_id: str, tf: str, start: datetime,
         if filtered:
             return filtered
 
-    # 4. Synthetic fallback
+    # 4. Synthetic fallback only when explicitly allowed.
+    if not allow_synthetic:
+        return []
     span_days = max((end - start).days, 7)
     return synthetic_series_tf(
         tf, start=start, days=span_days,
@@ -763,7 +765,7 @@ def fetch_historical_series(dataset_id: str, tf: str, start: datetime,
 # Combined fetcher with fallback chain
 # ---------------------------------------------------------------------------
 def fetch_live_series(dataset_id: str, tf: str = "1d",
-                      days: int = 365, seed: int = 11) -> list[dict]:
+                      days: int = 365, seed: int = 11, *, allow_synthetic: bool = True) -> list[dict]:
     """Fetch real prices for a live dataset, with multi-source fallback.
 
     Tries Binance → CoinGecko → OKX → synthetic in order. Returns the
@@ -772,7 +774,7 @@ def fetch_live_series(dataset_id: str, tf: str = "1d",
     """
     coin = LIVE_COINS.get(dataset_id)
     if coin is None:
-        return synthetic_series_tf(tf, days=days, seed=seed)
+        return synthetic_series_tf(tf, days=days, seed=seed) if allow_synthetic else []
 
     # 1. Binance
     live = fetch_binance_klines(symbol=coin["symbol"], tf=tf, days=days)
@@ -814,7 +816,9 @@ def fetch_live_series(dataset_id: str, tf: str = "1d",
     if live:
         return live
 
-    # 9. Synthetic fallback
+    # 9. Synthetic fallback only when explicitly allowed.
+    if not allow_synthetic:
+        return []
     return synthetic_series_tf(
         tf, days=days, start_price=coin["default_price"],
         vol_annual=0.70, seed=seed)

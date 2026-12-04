@@ -14,18 +14,14 @@ def sma(values: list[float], period: int) -> float | None:
 
 
 def ema(values: list[float], period: int) -> float | None:
-    """Exponential moving average over the last `period` values.
-
-    Seeds with the SMA of the first `period` values in the window, then
-    applies the smoothing forward (oldest to newest) so the latest value
-    carries the full smoothing weight k.
-    """
+    """EMA seeded with the first period's SMA, then smoothed forward."""
+    if period < 1:
+        raise ValueError("EMA period must be positive")
     if len(values) < period:
         return None
     k = 2.0 / (period + 1.0)
-    window = values[-period:]
-    seed = sum(window) / period
-    for v in window[1:]:
+    seed = sum(values[:period]) / period
+    for v in values[period:]:
         seed = v * k + seed * (1.0 - k)
     return seed
 
@@ -89,16 +85,14 @@ FIB_RATIOS = (0.0, 0.236, 0.382, 0.5, 0.618, 0.786, 1.0, 1.618)
 
 
 def atr(values: list[float], period: int = 14) -> list[float]:
-    """Average True Range.
+    """Close-only volatility proxy, not OHLC true range.
 
-    ATR measures price volatility using the True Range, which is the
-    maximum of: current high-low, |current high - prev close|,
-    |current low - prev close|.
+    Kept for regression channels where only close prices are available.
     """
     tr_list: list[float] = []
     for i in range(len(values)):
         if i == 0:
-            tr = values[i] if values[i] else 0.0
+            tr = 0.0
         else:
             tr = max(
                 values[i] - values[i - 1],

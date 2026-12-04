@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import math
 import os
+import re
+import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -31,6 +33,12 @@ from .live import (fetch_panchang, panchang_summary, live_dataset_choices,
                    fetch_historical_series)
 from .panchang import muhurta_timings
 from .strategies import default_strategies
+from .orderflow import (OrderFlowError, MAX_CSV_BYTES, parse_csv, build_snapshot,
+                        fetch_binance_snapshot, validate_binance_symbol,
+                        fetch_coinbase_snapshot, validate_coinbase_product)
+from . import workspaces
+from . import markettrace
+from .free_market_data import MarketDataError, fetch_alpha_daily
 
 UPLOAD_DIR = Path(os.environ.get("ASTRO_UPLOAD_DIR", "data/uploads"))
 
@@ -83,20 +91,31 @@ def api_calendar(days: int = 60):
 
 @app.post("/api/upload")
 async def api_upload(file: UploadFile = File(...)):
+    raw_name = os.path.basename((file.filename or "upload.csv").replace("\\", "/"))
+    name = re.sub(r"_{2,}", "_", re.sub(r"[^A-Za-z0-9_-]", "_", Path(raw_name).stem)).strip("_")
+    if (not name or not re.search(r"[A-Za-z0-9]", name)
+            or name in DATASETS or name in LIVE_COINS):
+        await file.close()
+        return JSONResponse({"error": "Invalid or reserved dataset name"}, status_code=400)
+    content = await file.read(MAX_CSV_BYTES + 1)
+    await file.close()
+    if len(content) > MAX_CSV_BYTES:
+        return JSONResponse({"error": "CSV exceeds 10 MB"}, status_code=400)
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-    # Strip any path components and reject traversal / control chars.
-    raw_name = os.path.basename(file.filename or "upload.csv")
-    name = raw_name.replace(".csv", "").replace(".", "_").replace("", "_").strip()
-    if not name or name in ("_", "..") or any(c in name for c in ("\x00",)):
-        return JSONResponse({"error": "Invalid filename"}, status_code=400)
-    path = UPLOAD_DIR / f"{name}.csv"
-    content = await file.read()
-    path.write_bytes(content)
+    temp_path = None
     try:
-        rows = load_csv(str(path))
-    except ValueError as exc:
+        with tempfile.NamedTemporaryFile(dir=UPLOAD_DIR, suffix=".tmp", delete=False) as fh:
+            temp_path = Path(fh.name)
+            fh.write(content)
+        rows = load_csv(str(temp_path))
+        temp_path.replace(UPLOAD_DIR / f"{name}.csv")
+    except (ValueError, UnicodeError) as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
     _uploads[name] = rows
+    _live_sessions.pop(f"{name}:1d", None)
     return {"ok": True, "dataset": name, "rows": len(rows),
             "start": rows[0]["date"].date().isoformat(),
             "end": rows[-1]["date"].date().isoformat()}
@@ -111,6 +130,10 @@ def api_backtest(dataset: str = "btc", fee: float = 10.0,
     fee = max(0.0, min(10000.0, fee))
     if tf not in TIMEFRAMES:
         return JSONResponse({"error": f"Unknown timeframe {tf!r}"}, status_code=400)
+    if mode not in ("live", "historical"):
+        return JSONResponse({"error": "Unknown backtest mode"}, status_code=400)
+    if dataset not in DATASETS and dataset not in LIVE_COINS and dataset not in _uploads:
+        return JSONResponse({"error": f"Unknown dataset {dataset!r}"}, status_code=400)
     # Parse start/end dates (applicable to all modes and dataset types).
     start_dt = None
     end_dt = None
@@ -129,6 +152,9 @@ def api_backtest(dataset: str = "btc", fee: float = 10.0,
         except ValueError:
             return JSONResponse({"error": "Bad end date format, use ISO (YYYY-MM-DD)"}, status_code=400)
 
+    if start_dt and end_dt and start_dt > end_dt:
+        return JSONResponse({"error": "Start date must not be after end date"}, status_code=400)
+
     # Cache key for this dataset + timeframe + date range.
     cache_start = start.split("T")[0] if start else None
     cache_end = end.split("T")[0] if end else None
@@ -136,7 +162,9 @@ def api_backtest(dataset: str = "btc", fee: float = 10.0,
     # Check the local cache first — if data was fetched before for this
     # exact dataset + timeframe + date range, load it instead of
     # re-fetching from the API.
-    cached_prices = get_cached(dataset, tf, cache_start, cache_end)
+    # Live and uploaded sources may change, and legacy entries may contain
+    # synthetic fallbacks or prior uploads. Never reuse those as fresh data.
+    cached_prices = None  # avoid stale or date-granularity cache collisions
     cache_source = None
     if cached_prices:
         prices = cached_prices
@@ -162,10 +190,11 @@ def api_backtest(dataset: str = "btc", fee: float = 10.0,
                     start_dt = datetime.now(timezone.utc) - timedelta(days=90)
                 if end_dt is None:
                     end_dt = datetime.now(timezone.utc)
-                prices = fetch_historical_series(dataset, tf, start_dt, end_dt)
+                prices = fetch_historical_series(dataset, tf, start_dt, end_dt, allow_synthetic=False)
             elif dataset in DATASETS:
                 cfg = DATASETS[dataset]
-                prices = synthetic_series_tf(tf, days=cfg.get("days", 1460),
+                prices = synthetic_series_tf(tf, start=cfg["start"],
+                                             days=cfg.get("days", 1460),
                                              start_price=cfg["start_price"],
                                              vol_annual=cfg["vol"], seed=cfg["seed"])
             elif dataset in _uploads:
@@ -176,11 +205,12 @@ def api_backtest(dataset: str = "btc", fee: float = 10.0,
             if dataset in DATASETS or dataset in LIVE_COINS:
                 if dataset in DATASETS:
                     cfg = DATASETS[dataset]
-                    prices = synthetic_series_tf(tf, days=cfg.get("days", 1460),
+                    prices = synthetic_series_tf(tf, start=cfg["start"],
+                                                 days=cfg.get("days", 1460),
                                                  start_price=cfg["start_price"],
                                                  vol_annual=cfg["vol"], seed=cfg["seed"])
                 else:
-                    prices = fetch_live_series(dataset, tf=tf, days=365)
+                    prices = fetch_live_series(dataset, tf=tf, days=365, allow_synthetic=False)
             elif dataset in _uploads:
                 prices = _uploads[dataset]
             else:
@@ -206,10 +236,10 @@ def api_backtest(dataset: str = "btc", fee: float = 10.0,
             prices = filtered
         # Store the fetched data to the local cache so future runs with
         # different strategies reuse it without re-fetching.
-        if prices and len(prices) > 1:
-            src_name = "synthetic" if dataset in DATASETS else (
-                "live" if dataset in LIVE_COINS else "uploaded")
-            store_cached(dataset, tf, cache_start, cache_end, prices, src_name)
+
+
+    if not prices or len(prices) < 2:
+        return JSONResponse({"error": "Not enough price data for the requested range or the data provider is unavailable"}, status_code=503)
 
     # Fresh strategies for every run (they are stateful).
     strategies = default_strategies()
@@ -245,7 +275,7 @@ def api_backtest(dataset: str = "btc", fee: float = 10.0,
         "timeframe": tf,
         "report": report.to_dict(),
         "overlay": {"moon_phases": overlay, "mercury_retro": merc_retro},
-        "cache": cache_info(dataset, tf, cache_start, cache_end),
+        "cache": {"cached": False},
     }
 
 
@@ -277,29 +307,14 @@ def _get_live_session(dataset: str, tf: str, fee_bps: float) -> dict:
     from .strategies import default_strategies
     strategies = default_strategies()
 
-    # Fetch initial history (last 365 bars at the timeframe).
-    if dataset in DATASETS:
-        cfg = DATASETS[dataset]
-        prices = synthetic_series_tf(tf, days=365,
-                                     start_price=cfg["start_price"],
-                                     vol_annual=cfg["vol"], seed=cfg["seed"])
-        source = "synthetic"
-        is_live = False
-    elif dataset in LIVE_COINS:
-        prices, source, is_live = _live_prices(dataset, tf, 365)
-    elif dataset in _uploads:
-        prices = _uploads[dataset][-365:]
-        source = "uploaded"
-        is_live = False
-    else:
-        prices = synthetic_series_tf(tf, days=365, seed=11)
-        source = "synthetic"
-        is_live = False
+    # Fetch initial history (last 365 bars at the timeframe) through the
+    # single resolver so every dataset type is labelled consistently.
+    prices, source, is_live = _live_prices(dataset, tf, 365)
+    if not prices:
+        raise ValueError("Unknown dataset")
 
     if not prices:
-        prices = synthetic_series_tf(tf, days=365, seed=11)
-        source = "synthetic"
-        is_live = False
+        raise ValueError("No market history available for this session")
 
     sess = {
         "price_history": list(prices[-300:]),  # rolling window for the chart
@@ -337,9 +352,10 @@ def api_live_session(dataset: str = "btc", tf: str = "1h",
     strategies, checks stop-loss, and returns the price chart data with
     BUY/SELL/SL marker events.
 
-    Each poll appends the latest tick to the rolling price history,
-    runs every strategy on the latest bar, and manages a live position
-    with stop-loss. The response includes:
+    Only live market datasets are accepted. Each poll appends the latest
+    real tick to the rolling price history, runs every strategy on the
+    latest bar, and manages a live position with stop-loss. If the live
+    price cannot be fetched the request fails instead of fabricating a tick. The response includes:
     - price_history: the rolling price series for the chart
     - events: list of BUY/SELL/SL marker events (date, price, type, strategy, reason, sl_price)
     - position: current open position {entry_price, entry_date, sl_price, entry_confidence} or None
@@ -353,7 +369,12 @@ def api_live_session(dataset: str = "btc", tf: str = "1h",
     if tf not in TIMEFRAMES:
         return JSONResponse({"error": f"Unknown timeframe {tf!r}"}, status_code=400)
 
-    sess = _get_live_session(dataset, tf, fee_bps)
+    if dataset not in LIVE_COINS:
+        return JSONResponse({"error": "Live sessions require a live market dataset"}, status_code=400)
+    try:
+        sess = _get_live_session(dataset, tf, fee_bps)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=503 if dataset in LIVE_COINS else 400)
 
     # --- Fetch the latest tick price ---
     tick_price = None
@@ -365,14 +386,12 @@ def api_live_session(dataset: str = "btc", tf: str = "1h",
             tick_date = datetime.now(timezone.utc)
             sess["is_live"] = True
             sess["source"] = source
+        else:
+            sess["is_live"] = False
+            return JSONResponse({"error": "Live price unavailable; session not advanced"}, status_code=503)
 
     if tick_price is None:
-        # No live tick available — use the last bar's close as the latest.
-        if sess["price_history"]:
-            tick_price = sess["price_history"][-1]["close"]
-            tick_date = sess["price_history"][-1]["date"]
-        else:
-            return JSONResponse({"error": "No price data available"}, status_code=400)
+        return JSONResponse({"error": "Live sessions require a live market dataset; historical and synthetic datasets cannot advance"}, status_code=400)
 
     # --- Append the tick to the rolling history ---
     sess["price_history"].append({"date": tick_date, "close": tick_price})
@@ -675,22 +694,29 @@ def _live_prices(dataset: str, tf: str, days: int) -> tuple[list[dict], str, boo
 
     if dataset in LIVE_COINS:
         coin = LIVE_COINS[dataset]
-        live = fetch_live_series(dataset, tf=tf, days=days)
-        source = "network"
+        live = fetch_live_series(dataset, tf=tf, days=days, allow_synthetic=False)
+        source = "market data (provider unspecified)"
         if not live:
-            source = "synthetic"
-            live = synthetic_series_tf(tf, start=start, days=days,
-                                       start_price=coin["default_price"],
-                                       vol_annual=0.70, seed=11)
-        # Append the real-time ticker price as the latest bar.
+            # No feed reachable (e.g. sandboxed/offline): deterministic
+            # synthetic fallback, explicitly labelled so it can never be
+            # mistaken for real market data.
+            return (synthetic_series_tf(tf, start=start, days=days,
+                                        start_price=coin["default_price"],
+                                        vol_annual=0.70, seed=11),
+                    "synthetic (offline fallback)", False)
+        # Append a quote-only snapshot as a flat OHLC bar with zero volume.
+        # It is not an exchange candle and must not invent traded volume.
         lp = fetch_live_price(dataset)
         if lp:
             price, src_name = lp
             last_dt = live[-1]["date"]
-            # Place the live price at a time after the last closed bar.
-            bar_min = _tf_bar_minutes(tf)
-            live_dt = last_dt + timedelta(minutes=bar_min)
-            live.append({"date": live_dt, "close": price})
+            # Preserve chronological ordering without fabricating a future bar.
+            now = datetime.now(timezone.utc)
+            if last_dt.tzinfo is None:
+                now = now.replace(tzinfo=None)
+            live_dt = max(now, last_dt)
+            live.append({"date": live_dt, "open": price, "high": price, "low": price,
+                         "close": price, "volume": 0.0, "vwap": price})
             source = src_name
             is_live = True
             return live, source, is_live
@@ -703,9 +729,7 @@ def _live_prices(dataset: str, tf: str, days: int) -> tuple[list[dict], str, boo
     # Uploaded dataset at daily granularity - reuse as-is.
     if dataset in _uploads:
         return _uploads[dataset], "upload", False
-    # Unknown -> default to synthetic BTC so the panel still works.
-    return synthetic_series_tf(tf, start=start, days=days, start_price=90_000.0,
-                               vol_annual=0.55, seed=11), "synthetic", False
+    return [], "unknown dataset", False
 
 
 @app.get("/api/compare")
@@ -757,6 +781,216 @@ def api_compare(dataset: str = "btc", tf: str = "1d", fee: float = 10.0,
 # Chart types / tools catalog (Sierra Chart + ExoCharts)
 # ---------------------------------------------------------------------------
 
+@app.get("/api/market/alpha-daily")
+def api_alpha_daily(symbol: str = "IBM"):
+    """Free-tier daily equity bars only; never a tick or order-book source."""
+    try:
+        symbol, bars = fetch_alpha_daily(symbol)
+    except MarketDataError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=exc.status)
+    return {"source": "Alpha Vantage TIME_SERIES_DAILY (compact)", "symbol": symbol,
+            "bars": bars, "captured_at": datetime.now(timezone.utc).isoformat(),
+            "notice": "Daily unadjusted OHLCV; up to 100 bars. May be delayed or incomplete. No ticks, order book or real-time futures."}
+
+
+# ---------------------------------------------------------------------------
+# MarketTrace agent-feed — read-only MCP source (markettrace.ai)
+# ---------------------------------------------------------------------------
+def _markettrace_response(tool: str, symbol: str, data) -> dict:
+    return {"source": markettrace.SOURCE_LABEL, "endpoint": markettrace.mcp_url(),
+            "docs": markettrace.DOCS_URL, "tool": tool, "symbol": symbol,
+            "data": data,
+            "notice": ("MarketTrace data shown with attribution; coverage and age "
+                       "fields come from the source. Informational only, not "
+                       "financial advice.")}
+
+
+def _markettrace_call(tool: str, arguments: dict, symbol: str):
+    try:
+        data = markettrace.call_tool(tool, arguments)
+    except markettrace.MarketTraceError as exc:
+        return JSONResponse({"error": str(exc), "reason": exc.reason,
+                             "configured": markettrace.is_configured()},
+                            status_code=exc.status_code)
+    return _markettrace_response(tool, symbol, data)
+
+
+def _markettrace_symbol(symbol: str):
+    try:
+        return markettrace.normalize_symbol(symbol), None
+    except ValueError as exc:
+        return None, JSONResponse({"error": str(exc)}, status_code=400)
+
+
+@app.get("/api/markettrace/status")
+def api_markettrace_status():
+    """Connection status for the MarketTrace MCP feed (never the bearer)."""
+    return markettrace.status()
+
+
+@app.get("/api/markettrace/market-state")
+def api_markettrace_market_state(symbol: str = "BTC"):
+    """One normalized cross-venue snapshot (get_market_state)."""
+    sym, err = _markettrace_symbol(symbol)
+    if err:
+        return err
+    return _markettrace_call("get_market_state", {"symbol": sym}, sym)
+
+
+@app.get("/api/markettrace/funding")
+def api_markettrace_funding(symbol: str = "BTC"):
+    """Current funding ranked against its own history (get_funding_percentile)."""
+    sym, err = _markettrace_symbol(symbol)
+    if err:
+        return err
+    return _markettrace_call("get_funding_percentile", {"symbol": sym}, sym)
+
+
+@app.get("/api/markettrace/liquidations")
+def api_markettrace_liquidations(symbol: str = "BTC", window_s: int = 3600):
+    """Executed liquidations for a window (get_liquidations_recent).
+
+    Binance, Bybit and OKX only; USD values are estimates per the source.
+    """
+    sym, err = _markettrace_symbol(symbol)
+    if err:
+        return err
+    if not 60 <= window_s <= 86400:
+        return JSONResponse({"error": "window_s must be between 60 and 86400"},
+                            status_code=400)
+    return _markettrace_call("get_liquidations_recent",
+                             {"symbol": sym, "window_s": window_s}, sym)
+
+
+@app.get("/api/markettrace/volume-profile")
+def api_markettrace_volume_profile(symbol: str = "BTC", days: int = 7):
+    """POC / value area per UTC day (get_volume_profile); 1-30 days."""
+    sym, err = _markettrace_symbol(symbol)
+    if err:
+        return err
+    if not 1 <= days <= 30:
+        return JSONResponse({"error": "days must be between 1 and 30"},
+                            status_code=400)
+    return _markettrace_call("get_volume_profile",
+                             {"symbol": sym, "days": days}, sym)
+
+
+@app.get("/api/workspaces")
+def api_workspaces():
+    return {"workspaces": workspaces.list_saved()}
+
+
+@app.get("/api/workspaces/{workspace_id}")
+def api_workspace_get(workspace_id: str):
+    try:
+        item = workspaces.get(workspace_id)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    except (OSError, TypeError):
+        return JSONResponse({"error": "Could not read workspace"}, status_code=500)
+    if item is None:
+        return JSONResponse({"error": "Workspace not found"}, status_code=404)
+    return item
+
+
+@app.put("/api/workspaces/{workspace_id}")
+def api_workspace_put(workspace_id: str, data: dict):
+    try:
+        return workspaces.save(workspace_id, data)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    except OSError:
+        return JSONResponse({"error": "Could not save workspace"}, status_code=500)
+
+
+@app.delete("/api/workspaces/{workspace_id}")
+def api_workspace_delete(workspace_id: str):
+    try:
+        deleted = workspaces.delete(workspace_id)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    except OSError:
+        return JSONResponse({"error": "Could not delete workspace"}, status_code=500)
+    return {"deleted": deleted}
+
+
+@app.get("/api/orderflow/binance")
+def api_orderflow_binance(symbol: str = "BTCUSDT", price_step: str = "100",
+                          interval: int = 60, min_size: str = "0",
+                          max_size: str = "", side: str = "all", start: str = "", end: str = "",
+                          imbalance_ratio: str = "3", stack_length: int = 3, marker_size: str = "10",
+                          session_hour: int = 0, tpo_minutes: int = 30,
+                          bar_type: str = "time", bar_threshold: str = "100"):
+    """Recent public aggregate trades and a separate spot order-book snapshot."""
+    try:
+        symbol = validate_binance_symbol(symbol)
+        build_snapshot([], price_step, interval, min_size, max_size, side, start, end,
+                       imbalance_ratio, stack_length, marker_size, session_hour, tpo_minutes, bar_type, bar_threshold)
+    except OrderFlowError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    try:
+        symbol, trades, book = fetch_binance_snapshot(symbol)
+        result = build_snapshot(trades, price_step, interval, min_size, max_size, side, start, end,
+                                imbalance_ratio, stack_length, marker_size, session_hour, tpo_minutes, bar_type, bar_threshold)
+    except OrderFlowError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=502)
+    result.update({"source": "Binance Spot public aggregate trades (last 1000)",
+                   "symbol": symbol, "book": book,
+                   "captured_at": datetime.now(timezone.utc).isoformat(),
+                   "notice": "REST snapshots, not streaming; trade and book times are not synchronized."})
+    return result
+
+
+@app.get("/api/orderflow/coinbase")
+def api_orderflow_coinbase(symbol: str = "BTC-USD", price_step: str = "100",
+                           interval: int = 60, min_size: str = "0",
+                           max_size: str = "", side: str = "all", start: str = "", end: str = "",
+                           imbalance_ratio: str = "3", stack_length: int = 3, marker_size: str = "10",
+                           session_hour: int = 0, tpo_minutes: int = 30,
+                          bar_type: str = "time", bar_threshold: str = "100"):
+    """Recent public Coinbase Exchange trades and a separate L2 book snapshot."""
+    try:
+        symbol = validate_coinbase_product(symbol)
+        build_snapshot([], price_step, interval, min_size, max_size, side, start, end,
+                       imbalance_ratio, stack_length, marker_size, session_hour, tpo_minutes, bar_type, bar_threshold)
+    except OrderFlowError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    try:
+        symbol, trades, book = fetch_coinbase_snapshot(symbol)
+        result = build_snapshot(trades, price_step, interval, min_size, max_size, side, start, end,
+                                imbalance_ratio, stack_length, marker_size, session_hour, tpo_minutes, bar_type, bar_threshold)
+    except OrderFlowError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=502)
+    result.update({"source": "Coinbase Exchange Spot public trades (up to 1000)",
+                   "symbol": symbol, "book": book,
+                   "captured_at": datetime.now(timezone.utc).isoformat(),
+                   "notice": "REST snapshots, not streaming; trade and book times are not synchronized."})
+    return result
+
+
+@app.post("/api/orderflow/csv")
+async def api_orderflow_csv(file: UploadFile = File(...), price_step: str = "100",
+                            interval: int = 60, min_size: str = "0",
+                            max_size: str = "", side: str = "all", start: str = "", end: str = "",
+                            imbalance_ratio: str = "3", stack_length: int = 3, marker_size: str = "10",
+                            session_hour: int = 0, tpo_minutes: int = 30,
+                            bar_type: str = "time", bar_threshold: str = "100"):
+    """Analyze user-supplied aggressor-side trade records, without persisting them."""
+    try:
+        data = await file.read(MAX_CSV_BYTES + 1)
+        trades = parse_csv(data)
+        result = build_snapshot(trades, price_step, interval, min_size, max_size, side, start, end,
+                                imbalance_ratio, stack_length, marker_size, session_hour, tpo_minutes, bar_type, bar_threshold)
+    except OrderFlowError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    finally:
+        await file.close()
+    result.update({"source": "User-supplied CSV trades", "book": None,
+                   "captured_at": datetime.now(timezone.utc).isoformat(),
+                   "notice": "Historical upload; trade sides and timestamps are supplied by the user."})
+    return result
+
+
 @app.get("/api/chart/types")
 def api_chart_types():
     """List all available chart types, drawing tools, indicators,
@@ -776,7 +1010,7 @@ def api_chart(dataset: str = "btc", tf: str = "1d",
               chart_type: str = "candlestick",
               scale: str = "linear",
               indicators: str = "",
-              drawings: str = ""):
+              drawings: str = "", bars: int = 180):
     """Chart data with chart types, indicators, scale, and drawings.
 
     Parameters:
@@ -799,6 +1033,10 @@ def api_chart(dataset: str = "btc", tf: str = "1d",
     prices, source, is_live = _live_prices(dataset, tf, 365)
     if not prices:
         return JSONResponse({"error": "no price data available"}, status_code=503)
+
+    if not 1 <= bars <= 365:
+        return JSONResponse({"error": "bars must be between 1 and 365"}, status_code=400)
+    prices = prices[-bars:]
 
     # Apply chart type transformation
     chart_data = transform_chart(prices, chart_type)
@@ -888,6 +1126,14 @@ def api_chart(dataset: str = "btc", tf: str = "1d",
             } for p in prices
         ],
         "indicators": indicator_data,
+        "indicator_notes": {
+            "volume_profile": "Approximation: candle volume assigned to each close, not trade-level volume.",
+            "tpo_profile": "Approximation: close-only counts, not a full TPO profile.",
+            "cvd": "Estimated from candle price direction; not actual buy/sell delta.",
+            "footprint": "Synthetic distribution from candles; not trade-level footprint.",
+            "open_interest": "Simulated from price and volume; not exchange open interest.",
+            "net_longs_shorts": "Simulated from price and volume; not trader positions."
+        },
         "drawings": drawing_results,
     }
 
@@ -1205,10 +1451,29 @@ HTML_PAGE = """<!doctype html>
 <div class="disclaimer">⚠️ Educational/experimental only. Financial astrology is not a verified trading method. Not financial advice.</div>
 
 <div class="container">
-<div class="tabs">
+<div class="panel" id="workspacePanel">
+  <h2>Workspaces <span class="muted">· save a layout or open it in a separate window</span></h2>
+  <div class="controls" style="flex-wrap:wrap;gap:8px">
+    <label class="ctl">Name <input id="wsName" maxlength="80" value="Main"></label>
+    <label class="ctl">Group label <input id="wsGroup" maxlength="80" placeholder="Optional"></label>
+    <label class="ctl"><input id="wsLink" type="checkbox"> Link venue, symbol &amp; interval within group</label>
+    <button id="wsShare">Share to group</button>
+    <button id="wsSave">Save this workspace</button>
+    <button id="wsNew">Open copy in new window</button>
+    <label class="ctl">Saved workspaces <select id="wsSaved"></select></label>
+    <button id="wsOpen">Open saved in new window</button>
+    <button id="wsDelete">Delete saved</button>
+    <button id="wsLeft" title="Move active tab left">← Tab</button>
+    <button id="wsRight" title="Move active tab right">Tab →</button>
+  </div>
+  <p id="wsStatus" class="muted" role="status">Drag tabs to reorder; save to keep the layout. Linking shares venue, symbol and interval, not loaded data; reload after a change.</p>
+</div>
+<div class="tabs" id="workspaceTabs">
   <div class="tab active" id="tabBacktest">📊 Backtest</div>
   <div class="tab" id="tabCharts">📈 Charts</div>
+  <div class="tab" id="tabOrderflow">Order Flow</div>
   <div class="tab" id="tabLive">⚡ Live Feed</div>
+  <div class="tab" id="tabMarketTrace">MarketTrace</div>
 </div>
 
 <main>
@@ -1377,6 +1642,13 @@ HTML_PAGE = """<!doctype html>
   <!-- ===================== CHARTS VIEW ===================== -->
   <div id="view-charts" style="display:none">
     <div class="panel">
+      <h2>Free daily equity data <span class="muted">· Alpha Vantage, not a dxFeed tick/depth feed</span></h2>
+      <p class="muted">Unadjusted daily bars only, up to 100. Not real-time; no futures tick history, DOM or order flow. The provider's public demo key is limited to IBM; configure ALPHAVANTAGE_API_KEY locally for your own free key. Provider limits and terms apply.</p>
+      <div class="controls" style="flex-wrap:wrap;gap:10px"><label class="ctl">Equity symbol <input id="equitySymbol" value="IBM" maxlength="20"></label><button id="equityLoad">Load daily equity data</button><span id="equityStatus" class="muted" role="status">Not loaded.</span></div>
+      <canvas id="equityChart" style="height:220px"></canvas>
+      <div id="equityTable" class="table-wrap muted">Daily bars will appear here.</div>
+    </div>
+    <div class="panel">
       <h2>Chart controls <span class="muted">· Sierra Chart / ExoCharts charting options</span></h2>
       <div class="controls" style="flex-wrap:wrap;gap:10px">
         <label class="ctl">Dataset
@@ -1426,7 +1698,8 @@ HTML_PAGE = """<!doctype html>
     </div>
 
     <div class="panel">
-      <h2>Indicators <span class="muted">· Sierra Chart + ExoCharts</span></h2>
+      <h2>Indicators <span class="muted">· experimental candle-based indicators</span></h2>
+      <p class="muted">The legacy footprint, CVD, open interest and long/short values here are simulated estimates from candles, not exchange data. Volume profile uses candle closes; TPO is a close-only approximation. For trade-based data, use the Order Flow tab.</p>
       <div class="controls" style="flex-wrap:wrap;gap:8px" id="indicatorToggles"></div>
     </div>
 
@@ -1456,6 +1729,93 @@ HTML_PAGE = """<!doctype html>
       <div id="drawingsList" class="muted" style="font-size:12px">No drawings computed.</div>
     </div>
   </div><!-- /view-charts -->
+
+  <div id="view-orderflow" style="display:none">
+    <div class="panel">
+      <h2>Order Flow <span class="muted">· real trade records, not candle estimates</span></h2>
+      <p class="muted">Binance or Coinbase Spot: up to 1,000 recent trades plus a separate order-book snapshot. Binance trades are aggregated; Coinbase trades are venue-specific. Manual refresh only; trade and book snapshots are not synchronized or continuous. CSV imports need aggressor-side trade records. No synthetic fallback.</p>
+      <div class="controls" style="flex-wrap:wrap;gap:10px">
+        <label class="ctl">Venue <select id="ofSource"><option value="binance">Binance Spot</option><option value="coinbase">Coinbase Exchange Spot</option></select></label>
+        <label class="ctl">Symbol <input id="ofSymbol" value="BTCUSDT" maxlength="41"></label>
+        <label class="ctl">Price bucket size <input id="ofStep" type="number" value="100" min="0.000000000001" step="any"></label>
+        <label class="ctl">Bar type <select id="ofBarType"><option value="time">Time</option><option value="volume">Volume</option><option value="range">Range</option></select></label>
+        <label class="ctl">Threshold (base volume / price range) <input id="ofThreshold" type="number" min="0.000000000001" value="100" step="any"></label>
+        <label class="ctl">Time interval <select id="ofInterval"><option value="60">1 minute</option><option value="180">3 minutes</option><option value="300">5 minutes</option><option value="900">15 minutes</option><option value="1800">30 minutes</option><option value="3600">1 hour</option><option value="7200">2 hours</option><option value="14400">4 hours</option></select></label>
+        <label class="ctl">Min trade size <input id="ofMin" type="number" value="0" min="0" step="any"></label>
+        <label class="ctl">Max size (optional) <input id="ofMax" type="number" min="0" step="any"></label>
+        <label class="ctl">Aggressor <select id="ofSide"><option value="all">All</option><option value="buy">Buy</option><option value="sell">Sell</option></select></label>
+        <label class="ctl">From UTC (optional) <input id="ofStart" placeholder="2024-01-01T00:00:00Z"></label>
+        <label class="ctl">Until UTC (exclusive) <input id="ofEnd" placeholder="2024-01-02T00:00:00Z"></label>
+        <label class="ctl">Diagonal imbalance ratio <input id="ofRatio" type="number" value="3" min="1" max="1000" step="any"></label>
+        <label class="ctl">Stack length <input id="ofStack" type="number" value="3" min="2" max="20" step="1"></label>
+        <label class="ctl">Large trade ≥ size <input id="ofMarker" type="number" value="10" min="0.000000000001" step="any"></label>
+        <label class="ctl">Session start hour UTC <input id="ofSessionHour" type="number" value="0" min="0" max="23" step="1"></label>
+        <label class="ctl">TPO period <select id="ofTpoMinutes"><option value="15">15 min</option><option value="30" selected>30 min</option><option value="60">60 min</option></select></label>
+        <button id="ofLoad">Load venue snapshot</button>
+      </div>
+      <div class="controls" style="margin-top:12px;flex-wrap:wrap;gap:10px">
+        <label class="ctl">Trade CSV <input id="ofFile" type="file" accept=".csv,text/csv"></label>
+        <button id="ofUpload">Analyze CSV</button>
+        <span class="muted">Headers: timestamp,price,quantity,side; UTC milliseconds or ISO timestamp with timezone. Side is buy/sell aggressor.</span>
+      </div>
+      <p id="ofStatus" class="muted" role="status">Choose a source to begin.</p>
+      <p id="ofSummary" class="muted"></p>
+    </div>
+    <div class="panel">
+      <h2>Footprint chart <span class="muted">· recent selected trades only; click a column for bar details</span></h2>
+      <div class="controls" style="gap:8px;flex-wrap:wrap">
+        <label class="ctl">Show <select id="fpMode"><option value="bidask">Bid × Ask</option><option value="delta">Delta</option><option value="volume">Volume</option><option value="trades">Trades / records</option><option value="average">Average record size</option></select></label>
+        <label class="ctl">Units <select id="fpUnit"><option value="base">Base coin</option><option value="quote">Quote notional</option></select></label>
+        <label class="ctl">Bars on screen <select id="fpBars"><option value="5">5</option><option value="10" selected>10</option><option value="20">20</option><option value="30">30</option></select></label>
+        <label class="ctl"><input type="checkbox" id="fpPoc" checked> POC</label>
+        <label class="ctl"><input type="checkbox" id="fpImbalance" checked> Imbalances</label>
+        <label class="ctl"><input type="checkbox" id="fpVolumePane" checked> Volume pane</label>
+        <label class="ctl"><input type="checkbox" id="fpDeltaPane" checked> Delta pane</label>
+        <label class="ctl"><input type="checkbox" id="fpCvdPane" checked> Visible CVD pane</label>
+        <button id="fpPrevious">← Older</button><button id="fpNext">Newer →</button><button id="fpReset">Latest bars</button>
+      </div>
+      <p class="muted">Numbers are based only on the loaded sample, not full exchange history. Quote notional uses each trade's price in its quote currency (USD and USDT are not interchangeable). Binance counts aggregate records, not individual fills.</p>
+      <p id="fpStatus" class="muted">Load a venue snapshot or CSV to view a footprint.</p>
+      <div id="fpGrid" class="table-wrap" style="max-height:530px;overflow:auto"></div>
+      <div id="fpPanes" class="table-wrap"></div><div id="fpDetails" class="muted"></div>
+      <p class="muted">Not available: futures/OI/liquidations, multi-exchange aggregates, proprietary signals, live streaming, screenshot annotations and exact CoinGlass parity.</p>
+    </div>
+    <div class="grid2">
+      <div class="panel"><h2>DOM <span class="muted">· selected venue depth snapshot, not streaming</span></h2><div id="ofBook" class="table-wrap muted">No order-book data.</div></div>
+      <div class="panel"><h2>Trade volume profile <span class="muted">· selected trades; price bucket lower edge</span></h2><div id="ofProfile" class="table-wrap muted">No trades loaded.</div></div>
+    </div>
+    <div class="panel"><h2>Session TPO and volume profiles <span class="muted">· 24-hour UTC sessions; high-to-low range filled per observed period</span></h2><div id="ofSessions" class="table-wrap muted">No trades loaded.</div><div id="ofSessionLevels" class="table-wrap muted"></div></div>
+    <div class="panel"><h2>Observed-price bar profile <span class="muted">· counts selected bars containing an observed trade in each bucket; not conventional high-to-low TPO</span></h2><div id="ofTpo" class="table-wrap muted">No trades loaded.</div></div>
+    <div class="panel"><h2>Footprint <span class="muted">· buy/sell aggressor quantity by interval and price bucket</span></h2><div id="ofFootprint" class="table-wrap muted">No trades loaded.</div></div>
+    <div class="panel"><h2>Trade size, delta bars and VWAP <span class="muted">· per interval, based only on selected trade records</span></h2><div id="ofStudies" class="table-wrap muted">No trades loaded.</div></div>
+    <div class="panel"><h2>Large-trade markers <span class="muted">· threshold applies to each input trade or Binance aggregate trade</span></h2><div id="ofMarkers" class="table-wrap muted">No trades loaded.</div></div>
+    <div class="panel"><h2>Recent filtered trades <span class="muted">· up to 100, newest first</span></h2><div id="ofTape" class="table-wrap muted">No trades loaded.</div></div>
+  </div>
+  <!-- ===================== MARKETTRACE VIEW ===================== -->
+  <div id="view-markettrace" style="display:none">
+    <div class="panel">
+      <h2>MarketTrace <span class="muted">· read-only MCP feed from markettrace.ai · every result shown with its source</span></h2>
+      <div class="controls">
+        <label class="ctl">Asset
+          <select id="mtSymbol">
+            <option>BTC</option><option>ETH</option><option>SOL</option><option>BNB</option>
+            <option>XRP</option><option>DOGE</option><option>HYPE</option><option>ZEC</option><option>ENA</option>
+          </select>
+        </label>
+        <button id="mtState">Market state</button>
+        <button id="mtFunding">Funding percentile</button>
+        <button id="mtLiq">Liquidations 1h</button>
+        <button id="mtProfile">Volume profile</button>
+        <button id="mtStatusRefresh">Refresh status</button>
+        <span id="mtStatus" class="muted">Checking MarketTrace…</span>
+      </div>
+      <p class="muted">Data comes from MarketTrace's free read-only MCP endpoint (ai.markettrace/agent-feed). Per-account rate limits apply; this app spaces calls and caches them for 30 s. No sign-in token is stored in the app or in workspaces. Coverage and age fields are the source's own. Informational only, not financial advice. Full feature catalog: MARKETTRACE.md.</p>
+    </div>
+    <div class="panel"><h2>Market state <span class="muted">· get_market_state · one normalized snapshot across Binance, Bybit, OKX and Hyperliquid</span></h2><div id="mtStateOut" class="table-wrap muted">Choose an asset and press “Market state”.</div></div>
+    <div class="panel"><h2>Funding percentile <span class="muted">· get_funding_percentile · rank against up to 730 days of its own history</span></h2><div id="mtFundingOut" class="table-wrap muted">Not loaded.</div></div>
+    <div class="panel"><h2>Executed liquidations <span class="muted">· get_liquidations_recent · window up to 24 h · Binance, Bybit, OKX only · USD values are source estimates</span></h2><div id="mtLiqOut" class="table-wrap muted">Not loaded.</div></div>
+    <div class="panel"><h2>Volume profile <span class="muted">· get_volume_profile · POC and 70% value area per UTC day from the four-venue tape</span></h2><div id="mtProfileOut" class="table-wrap muted">Not loaded.</div></div>
+  </div><!-- /view-markettrace -->
 </main>
 </div><!-- /container -->
 
@@ -1467,12 +1827,13 @@ let selected = "combined";
 const $ = id => document.getElementById(id);
 
 function switchTab(which) {
-  const tabs = { backtest: "tabBacktest", live: "tabLive", charts: "tabCharts" };
-  const views = { backtest: "view-backtest", live: "view-live", charts: "view-charts" };
+  const tabs = { backtest: "tabBacktest", live: "tabLive", charts: "tabCharts", orderflow: "tabOrderflow", markettrace: "tabMarketTrace" };
+  const views = { backtest: "view-backtest", live: "view-live", charts: "view-charts", orderflow: "view-orderflow", markettrace: "view-markettrace" };
   document.querySelectorAll(".tab").forEach(t => t.classList.remove("active"));
   $(tabs[which]).classList.add("active");
   Object.values(views).forEach(v => $(v).style.display = "none");
   $(views[which]).style.display = "";
+  if (which === "backtest" && workspaceReady) ensureBacktestLoaded();
   if (which === "live") {
     if (!_liveLoaded) {
       _liveLoaded = true;
@@ -1490,7 +1851,9 @@ function switchTab(which) {
     setupCanvas($("chartCanvas"));
     setupCanvas($("profileCanvas"));
     if (CHART_DATA) { drawChart(); drawProfile(); }
+    if (EQUITY_DATA) drawEquityChart();
   }
+  if (which === "markettrace") initMarketTrace();
 }
 
 let _chartsLoaded = false;
@@ -1508,6 +1871,7 @@ function setupCanvas(cv) {
 window.addEventListener("resize", () => {
   if (DATA) { setupCanvas($("chart")); draw(); }
   setupCanvas($("liveChart"));
+  if (EQUITY_DATA && $('view-charts').style.display !== 'none') drawEquityChart();
 });
 
 async function init() {
@@ -1528,24 +1892,43 @@ async function init() {
   $("tabBacktest").addEventListener("click", () => switchTab("backtest"));
   $("tabLive").addEventListener("click", () => switchTab("live"));
   $("tabCharts").addEventListener("click", () => switchTab("charts"));
+  $("tabOrderflow").addEventListener("click", () => switchTab("orderflow"));
+  $("tabMarketTrace").addEventListener("click", () => switchTab("markettrace"));
+  $("ofLoad").addEventListener("click", () => loadOrderflow(false));
+  $("ofUpload").addEventListener("click", () => loadOrderflow(true));
+  initFootprint();
+  $("equityLoad").addEventListener("click", loadEquity);
+  $('equitySymbol').addEventListener('change', () => {
+    equityRequest++; EQUITY_DATA = null;
+    $('equityStatus').textContent = 'Symbol changed; reload daily data.';
+    $('equityTable').textContent = 'No daily bars loaded.';
+    setupCanvas($('equityChart'));
+  });
   setupCanvas($("chart"));
   toggleMode();
-  await run();
-  const c = await fetch("/api/calendar?days=60");
-  const cal = await c.json();
-  $("calendar").innerHTML = cal.events.map(e =>
-    `<div class="ev"><span class="d">${esc(e.date)}</span> ${esc(e.detail)}</div>`).join("") ||
-    `<div class="muted">No events in the next 60 days.</div>`;
-  loadPanchang();
   $("dirTf").addEventListener("change", loadDirection);
   $("dirRefresh").addEventListener("click", loadDirection);
-  // Populate crypto search with live coins only.
   let _liveCoins = d.datasets.filter(x => x.id.endsWith("_live"));
   _liveCoinSelected = _liveCoins[0] ? _liveCoins[0].id : "btc_live";
   populateCoinSearch(_liveCoins);
   setupCoinSearch();
   setupCanvas($("liveChart"));
-  await loadDirection();
+  await initWorkspace();
+  if (currentWorkspaceTab() === 'backtest') await ensureBacktestLoaded();
+}
+
+async function ensureBacktestLoaded() {
+  if (initialBacktestStarted) return;
+  initialBacktestStarted = true;
+  setupCanvas($("chart"));
+  await run();
+  try {
+    const c = await fetch("/api/calendar?days=60");
+    const cal = await c.json();
+    $("calendar").innerHTML = cal.events.map(e =>
+      `<div class="ev"><span class="d">${esc(e.date)}</span> ${esc(e.detail)}</div>`).join("") ||
+      `<div class="muted">No events in the next 60 days.</div>`;
+  } catch (e) { $("calendar").textContent = 'Calendar unavailable.'; }
 }
 
 let _liveCoinSelected = "btc_live";
@@ -2214,10 +2597,10 @@ const INDICATOR_DEFS = [
   {id:"atr", name:"ATR", color:"#d29922", panel:"indicator"},
   {id:"volume_profile", name:"Volume Profile", color:"#58a6ff", panel:"profile"},
   {id:"tpo_profile", name:"TPO Profile", color:"#bc8cff", panel:"profile"},
-  {id:"cvd", name:"CVD", color:"#3fb950", panel:"indicator"},
-  {id:"open_interest", name:"Open Interest", color:"#f85149", panel:"indicator"},
-  {id:"net_longs_shorts", name:"Net Longs/Shorts", color:"#d29922", panel:"indicator"},
-  {id:"footprint", name:"Footprint", color:"#58a6ff", panel:"footprint"},
+  {id:"cvd", name:"CVD (estimate)", color:"#3fb950", panel:"indicator"},
+  {id:"open_interest", name:"Open Interest (simulated)", color:"#f85149", panel:"indicator"},
+  {id:"net_longs_shorts", name:"Net Longs/Shorts (simulated)", color:"#d29922", panel:"indicator"},
+  {id:"footprint", name:"Footprint (estimate)", color:"#58a6ff", panel:"footprint"},
 ];
 
 const DRAWING_DEFS = [
@@ -2257,6 +2640,7 @@ function initCharts() {
   const dtDiv = $("drawingToolbar");
   dtDiv.innerHTML = DRAWING_DEFS.map((t, i) =>
     `<button class="draw-tool" data-tool="${t.id}" data-points="${t.points}"
+      ${t.points > 0 && t.id !== "fib_retracement" ? "disabled title='Not implemented'" : ""}
       style="background:var(--panel2);color:var(--fg);border:1px solid var(--line);
       padding:5px 12px;border-radius:6px;cursor:pointer;font-size:12px">
       ${esc(t.name)}
@@ -2280,6 +2664,7 @@ function initCharts() {
   $("chartTf").addEventListener("change", loadChart);
   $("chartType").addEventListener("change", loadChart);
   $("chartScale").addEventListener("change", loadChart);
+  $("chartBars").addEventListener("change", loadChart);
 
   // Copy dataset list to chart dataset selector.
   const dsSel = $("chartDataset");
@@ -2348,15 +2733,16 @@ async function loadChart() {
     }
   }
   // Add manual drawing specs.
-  for (const dp of drawingPoints) {
-    drawingParts.push(dp);
+  if (activeDrawingTool === "fib_retracement" && drawingPoints.length >= 2) {
+    const ys = drawingPoints.map(p => p.y);
+    drawingParts.push(`fib_retracement:${Math.max(...ys)}:${Math.min(...ys)}`);
   }
   const drawingParam = drawingParts.join(",");
 
   try {
     const params = new URLSearchParams({
       dataset: ds, tf: tf, chart_type: ct, scale: sc,
-      indicators: indNames, drawings: drawingParam,
+      indicators: indNames, drawings: drawingParam, bars: bars,
     });
     const r = await fetch(`/api/chart?${params.toString()}`);
     const d = await r.json();
@@ -2367,7 +2753,7 @@ async function loadChart() {
     drawChart();
     drawProfile();
     renderDrawingsList();
-    $("chartStatus").textContent = `${d.bars} bars · ${ct} · ${sc} scale`;
+    $("chartStatus").textContent = `${d.bars} bars · ${ct} · ${sc} scale · ${d.source}` + (["renko", "kagi", "point_and_figure", "three_line_break"].includes(ct) ? " · candle overlays and drawing interactions unavailable for transformed bars" : "");
   } catch (e) {
     $("chartStatus").textContent = "Error: " + e.message;
     $("chartStatus").className = "err";
@@ -2382,11 +2768,12 @@ function onChartClick(e) {
   const y = e.clientY - rect.top;
 
   const tool = DRAWING_DEFS.find(t => t.id === activeDrawingTool);
-  if (!tool) return;
+  if (!tool || !tool.points) return;
 
   // Convert click position to bar index and price.
   const PAD = {l: 60, r: 16, t: 14, b: 26};
   const W = rect.width, H = rect.height;
+  if (CHART_DATA.chart_data.length !== CHART_DATA.prices.length || ["renko", "kagi", "point_and_figure", "three_line_break"].includes(CHART_DATA.chart_type)) return;
   const n = CHART_DATA.prices.length;
   if (n === 0) return;
 
@@ -2403,8 +2790,12 @@ function onChartClick(e) {
   if (range < 1e-9) { lo -= 1; hi += 1; }
   const pad = range * 0.05;
   lo -= pad; hi += pad;
-  const price = hi - (hi - lo) * (y - PAD.t) / (H - PAD.t - PAD.b);
+  const fraction = (y - PAD.t) / (H - PAD.t - PAD.b);
+  const price = CHART_DATA.scale === "log" && lo > 0
+    ? Math.exp(Math.log(hi) - (Math.log(hi) - Math.log(lo)) * fraction)
+    : hi - (hi - lo) * fraction;
 
+  if (drawingPoints.length >= tool.points) drawingPoints = [];
   drawingPoints.push({
     tool: activeDrawingTool,
     high: prices[Math.min(barIdx, prices.length-1)].high,
@@ -2431,6 +2822,7 @@ function onChartMove(e) {
   const y = e.clientY - rect.top;
   const PAD = {l: 60, r: 16, t: 14, b: 26};
   const W = rect.width, H = rect.height;
+  if (CHART_DATA.chart_data.length !== CHART_DATA.prices.length || ["renko", "kagi", "point_and_figure", "three_line_break"].includes(CHART_DATA.chart_type)) return;
   const n = CHART_DATA.prices.length;
   if (n === 0) return;
 
@@ -2454,9 +2846,8 @@ function drawChart() {
   const H = cv.height / dpr;
   ctx.clearRect(0, 0, W, H);
   ctx.save();
-  ctx.scale(dpr, dpr);
-  const W2 = W / dpr;
-  const H2 = H / dpr;
+  const W2 = W;
+  const H2 = H;
 
   if (!CHART_DATA || !CHART_DATA.prices.length) {
     ctx.fillStyle = "#8b949e";
@@ -2470,7 +2861,9 @@ function drawChart() {
   const chartData = CHART_DATA.chart_data;
   const ct = CHART_DATA.chart_type;
   const PAD = {l: 60, r: 16, t: 14, b: 26};
-  const n = prices.length;
+  const n = chartData.length;
+  if (!n) { ctx.fillStyle = "#8b949e"; ctx.fillText("No transformed bars for this range", W2 / 2, H2 / 2); ctx.restore(); return; }
+  const transformed = ["renko", "kagi", "point_and_figure", "three_line_break"].includes(ct);
   const plotW = W2 - PAD.l - PAD.r;
   const plotH = H2 - PAD.t - PAD.b;
 
@@ -2483,7 +2876,9 @@ function drawChart() {
   lo -= pad; hi += pad;
 
   const x = i => PAD.l + plotW * (i / Math.max(n - 1, 1));
-  const yp = p => H2 - PAD.b - plotH * ((p - lo) / Math.max(hi - lo, 1e-9));
+  const logScale = CHART_DATA.scale === "log" && lo > 0;
+  const yval = p => logScale ? Math.log(Math.max(p, 1e-10)) : p;
+  const yp = p => H2 - PAD.b - plotH * ((yval(p) - yval(lo)) / Math.max(yval(hi) - yval(lo), 1e-9));
 
   // Grid
   ctx.strokeStyle = "#2d333b";
@@ -2495,7 +2890,7 @@ function drawChart() {
     ctx.beginPath();
     ctx.moveTo(PAD.l, yy); ctx.lineTo(W2 - PAD.r, yy);
     ctx.stroke();
-    const val = hi - (hi - lo) * g / 5;
+    const val = logScale ? Math.exp(Math.log(hi) - (Math.log(hi) - Math.log(lo)) * g / 5) : hi - (hi - lo) * g / 5;
     ctx.textAlign = "right";
     ctx.fillText(val.toLocaleString(undefined, {maximumFractionDigits: 0}), PAD.l - 6, yy + 3);
   }
@@ -2503,7 +2898,7 @@ function drawChart() {
   ctx.textAlign = "center";
   for (let k = 0; k <= 5; k++) {
     const i = Math.min(n - 1, Math.round(n * k / 5));
-    const dt = new Date(prices[i].date);
+    const dt = new Date(chartData[i].date);
     ctx.fillText(dt.toLocaleDateString(undefined, {month:"short", day:"numeric"}), x(i), H2 - PAD.b + 14);
   }
 
@@ -2627,8 +3022,8 @@ function drawChart() {
       ctx.strokeStyle = bullish ? "#3fb950" : "#f85149";
       ctx.lineWidth = 1;
       const xx = x(i);
-      const bodyTop = yp(p.close);
-      const bodyBot = yp(p.open);
+      const bodyTop = yp(Math.max(p.close, p.open));
+      const bodyBot = yp(Math.min(p.close, p.open));
       ctx.fillRect(xx - barW * 0.6, bodyTop, barW * 1.2, Math.max(bodyBot - bodyTop, 1));
       ctx.strokeRect(xx - barW * 0.6, bodyTop, barW * 1.2, Math.max(bodyBot - bodyTop, 1));
     }
@@ -2649,7 +3044,7 @@ function drawChart() {
   }
 
   // Draw VWAP and indicators on the chart
-  if (CHART_DATA.indicators) {
+  if (CHART_DATA.indicators && !transformed) {
     for (const [name, data] of Object.entries(CHART_DATA.indicators)) {
       if (name === "volume_profile" || name === "tpo_profile" || name === "footprint") continue;
       if (!data || !data.length) continue;
@@ -2703,7 +3098,7 @@ function drawChart() {
   }
 
   // Draw manual drawings
-  if (CHART_DATA.drawings) {
+  if (CHART_DATA.drawings && !transformed) {
     for (const dr of CHART_DATA.drawings) {
       if (dr.error) continue;
       const color = drawingColors[drawingColorIdx % drawingColors.length];
@@ -2799,9 +3194,8 @@ function drawProfile() {
   const H = cv.height / dpr;
   ctx.clearRect(0, 0, W, H);
   ctx.save();
-  ctx.scale(dpr, dpr);
-  const W2 = W / dpr;
-  const H2 = H / dpr;
+  const W2 = W;
+  const H2 = H;
   const PAD = {l: 50, r: 16, t: 14, b: 26};
 
   if (!CHART_DATA || !CHART_DATA.indicators) {
@@ -2927,6 +3321,427 @@ function renderDrawingsList() {
     info += `</div>`;
     return info;
   }).join("");
+}
+
+// Trade-based order-flow snapshot. Nothing is inferred from OHLC candles.
+function orderflowTable(headers, rows) {
+  if (!rows.length) return '<p class="muted">No matching data.</p>';
+  return `<table><thead><tr>${headers.map(h => `<th>${esc(h)}</th>`).join('')}</tr></thead><tbody>` +
+    rows.map(row => `<tr>${row.map(cell => `<td>${esc(String(cell))}</td>`).join('')}</tr>`).join('') + '</tbody></table>';
+}
+function ofNum(n) { return Number(n).toLocaleString(undefined, {maximumFractionDigits:8}); }
+function ofTime(ms) { return new Date(ms).toISOString().replace('T', ' ').replace('Z', ' UTC'); }
+function renderOrderflow(d) {
+  $('ofSummary').textContent = `${d.source}${d.symbol ? ' · ' + d.symbol : ''} · captured ${d.captured_at} · ${d.trade_count}/${d.input_count} records after filters · volume ${ofNum(d.volume)} · delta ${ofNum(d.delta)} · VWAP ${d.vwap === null ? '—' : ofNum(d.vwap)}. ${d.notice}`;
+  if (d.book) {
+    const rows = [];
+    for (const [price, qty] of d.book.asks.slice(0, 20).reverse()) rows.push(['Ask', ofNum(price), ofNum(qty)]);
+    for (const [price, qty] of d.book.bids.slice(0, 20)) rows.push(['Bid', ofNum(price), ofNum(qty)]);
+    $('ofBook').innerHTML = orderflowTable(['Side', 'Price', 'Size'], rows) + `<p class="muted">Top 20 levels each side · book update ID ${esc(String(d.book.last_update_id))} · ${d.book.auction_mode ? 'AUCTION: quotes may be indicative and crossed · ' : ''}filters do not apply to the order book.</p>`;
+  } else $('ofBook').textContent = 'No book in CSV trade data.';
+  const profile = d.profile.slice().sort((a, b) => b.volume - a.volume).slice(0, 100).sort((a,b) => b.price-a.price);
+  const composite = d.composite_volume;
+  const compositeText = !composite.available ? composite.reason : composite.poc === null ? 'No selected trade volume.' : `Composite POC ${ofNum(composite.poc)} · 70% value area ${ofNum(composite.value_area_low)} to ${ofNum(composite.value_area_high_exclusive)} (high exclusive).`;
+  $('ofProfile').innerHTML = `<p class="muted">${esc(compositeText)} Based on all selected trades, not an automatically defined exchange session.</p>` + orderflowTable(['Bucket ≥', 'Buy', 'Sell', 'Total', 'Delta'], profile.map(x => [ofNum(x.price), ofNum(x.buy), ofNum(x.sell), ofNum(x.volume), ofNum(x.delta)])) + '<p class="muted">Top 100 buckets by volume, sorted by price; POC and value area use all selected buckets.</p>';
+  const sessions = d.session_profiles;
+  $('ofSessions').innerHTML = orderflowTable(['Session start UTC','Observed periods','TPO POC','TPO VA low / high exclusive','Volume POC','Volume VA low / high exclusive'], sessions.sessions.map(s => s.available ? [ofTime(s.start), `${s.observed_periods}/${s.expected_periods}`, ofNum(s.tpo.poc), `${ofNum(s.tpo.value_area_low)} / ${ofNum(s.tpo.value_area_high_exclusive)}`, ofNum(s.volume.poc), `${ofNum(s.volume.value_area_low)} / ${ofNum(s.volume.value_area_high_exclusive)}`] : [ofTime(s.start), s.observed_periods, 'Unavailable', s.reason, '—', '—'])) + `<p class="muted">${esc(sessions.note)} Only the latest 30 sessions are shown; ${sessions.omitted_older_sessions} older sessions omitted. The source may be incomplete even if all periods contain trades.</p>`;
+  const latest = sessions.sessions.find(s => s.available);
+  if (latest) {
+    const levels = latest.levels.slice().sort((a,b) => b.tpo-a.tpo).slice(0,100).sort((a,b) => b.price-a.price);
+    $('ofSessionLevels').innerHTML = `<p class="muted">Latest available session ${esc(ofTime(latest.start))} · top 100 buckets by TPO count (all levels used for POC/value area)</p>` + orderflowTable(['Bucket ≥','TPO periods','Actual trade volume'], levels.map(x => [ofNum(x.price),x.tpo,ofNum(x.volume)]));
+  } else $('ofSessionLevels').textContent = '';
+  const tpo = d.tpo_observed.slice().sort((a,b) => b.periods-a.periods).slice(0,100).sort((a,b) => b.price-a.price);
+  $('ofTpo').innerHTML = orderflowTable(['Bucket ≥', 'Bars with trades'], tpo.map(x => [ofNum(x.price), x.periods])) + '<p class="muted">Top 100 buckets by bar count. Only observed trades count; gaps and prices not traded in this sample are not filled.</p>';
+  const rows = [];
+  for (const bar of d.bars.slice(-8).reverse()) {
+    const levels = bar.levels.slice().sort((a,b) => b.volume-a.volume).slice(0,30).sort((a,b) => b.price-a.price);
+    for (const x of levels) {
+      const flags = [x.buy_stacked ? 'BUY stack' : x.buy_imbalance ? 'BUY' : '', x.sell_stacked ? 'SELL stack' : x.sell_imbalance ? 'SELL' : ''].filter(Boolean).join(', ') || '—';
+      rows.push([ofTime(bar.start), ofNum(x.price), ofNum(x.buy), ofNum(x.sell), ofNum(x.delta), ofNum(bar.cvd), flags]);
+    }
+  }
+  $('ofFootprint').innerHTML = orderflowTable(['Interval UTC', 'Bucket ≥', 'Buy', 'Sell', 'Delta', 'CVD at interval end', 'Diagonal imbalance'], rows) + `<p class="muted">Last 8 intervals, top 30 buckets by volume per interval. Buy at this level / sell one level below; sell here / buy one level above. Denominator zero or missing → undefined, not flagged. Ratio ≥ ${ofNum(d.imbalance_ratio)}; stack ≥ ${d.stack_length} adjacent flagged buckets. Full results are in the API.</p>`;
+  const bands = d.vwap_bands;
+  const bandText = bands ? `Selected-trade VWAP ${ofNum(d.vwap)} · ±1σ ${ofNum(bands.lower_1)}–${ofNum(bands.upper_1)} · ±2σ ${ofNum(bands.lower_2)}–${ofNum(bands.upper_2)}.` : 'No VWAP for empty selection.';
+  $('ofStudies').innerHTML = `<p class="muted">${esc(bandText)} Quantity-weighted population standard deviation; not a session VWAP.</p>` + orderflowTable(['Interval UTC', 'Count', 'Avg size', 'Max size', 'Interval VWAP', 'Delta O/H/L/C'], d.bars.slice(-50).reverse().map(b => [ofTime(b.start), b.trade_size.count, ofNum(b.trade_size.average), ofNum(b.trade_size.max), ofNum(b.vwap), [b.delta_bar.open,b.delta_bar.high,b.delta_bar.low,b.delta_bar.close].map(ofNum).join(' / ')]));
+  $('ofMarkers').innerHTML = orderflowTable(['Time UTC', 'Price', 'Quantity', 'Aggressor'], d.markers.map(x => [ofTime(x.timestamp), ofNum(x.price), ofNum(x.quantity), x.side])) + `<p class="muted">${d.marker_count} selected trades ≥ ${ofNum(d.marker_size)}; displaying the latest 100. These are size flags, not trading signals.</p>`;
+  $('ofTape').innerHTML = orderflowTable(['Time UTC', 'Price', 'Quantity', 'Aggressor'], d.tape.map(x => [ofTime(x.timestamp), ofNum(x.price), ofNum(x.quantity), x.side]));
+}
+let orderflowRequest = 0;
+async function loadOrderflow(upload) {
+  const requestId = ++orderflowRequest;
+  $('ofStatus').textContent = 'Loading…';
+  $('ofSummary').textContent = '';
+  clearFootprint();
+  for (const id of ['ofBook','ofProfile','ofSessions','ofSessionLevels','ofTpo','ofFootprint','ofStudies','ofMarkers','ofTape']) $(id).textContent = 'No data loaded.';
+  const params = new URLSearchParams({price_step:$('ofStep').value, interval:$('ofInterval').value, min_size:$('ofMin').value, max_size:$('ofMax').value, side:$('ofSide').value, start:$('ofStart').value, end:$('ofEnd').value, imbalance_ratio:$('ofRatio').value, stack_length:$('ofStack').value, marker_size:$('ofMarker').value, session_hour:$('ofSessionHour').value, tpo_minutes:$('ofTpoMinutes').value, bar_type:$('ofBarType').value, bar_threshold:$('ofThreshold').value});
+  try {
+    let url, options;
+    if (upload) {
+      const file = $('ofFile').files[0];
+      if (!file) throw new Error('Choose a CSV file first.');
+      const form = new FormData(); form.append('file', file);
+      url = `/api/orderflow/csv?${params}`; options = {method:'POST', body:form};
+    } else {
+      params.set('symbol', $('ofSymbol').value);
+      const venue = $('ofSource').value;
+      if (!['binance','coinbase'].includes(venue)) throw new Error('Unknown venue.');
+      url = `/api/orderflow/${venue}?${params}`; options = {};
+    }
+    const r = await fetch(url, options);
+    const data = await r.json();
+    if (requestId !== orderflowRequest) return;
+    if (!r.ok) throw new Error(data.error || 'Request failed');
+    renderOrderflow(data);
+    footprintData = data; fpEnd = data.bars.length; fpSelected = null; renderFootprint();
+    $('ofStatus').textContent = 'Snapshot loaded. Refresh manually to update.';
+  } catch (err) { if (requestId === orderflowRequest) $('ofStatus').textContent = `Could not load: ${err.message}`; }
+}
+
+// Footprint columns contain observed price buckets from loaded trades only.
+let footprintData = null, fpEnd = 0, fpSelected = null;
+function clearFootprint() {
+  footprintData = null; fpEnd = 0; fpSelected = null;
+  $('fpGrid').textContent = ''; $('fpPanes').textContent = ''; $('fpDetails').textContent = '';
+  $('fpStatus').textContent = 'Load a venue snapshot or CSV to view a footprint.';
+}
+function initFootprint() {
+  for (const id of ['fpMode','fpUnit','fpBars','fpPoc','fpImbalance','fpVolumePane','fpDeltaPane','fpCvdPane']) $(id).addEventListener('change', renderFootprint);
+  $('fpPrevious').addEventListener('click', () => { if (!footprintData) return; fpEnd = Math.max(1, fpEnd - Number($('fpBars').value)); renderFootprint(); });
+  $('fpNext').addEventListener('click', () => { if (!footprintData) return; fpEnd = Math.min(footprintData.bars.length, fpEnd + Number($('fpBars').value)); renderFootprint(); });
+  $('fpReset').addEventListener('click', () => { if (!footprintData) return; fpEnd = footprintData.bars.length; fpSelected = null; renderFootprint(); });
+  $('fpGrid').addEventListener('click', e => {
+    const button = e.target.closest('[data-fp-index]');
+    if (button && footprintData) { fpSelected = Number(button.dataset.fpIndex); renderFootprintDetails(); }
+  });
+}
+function fpValues(level) {
+  const quote = $('fpUnit').value === 'quote';
+  const buy = quote ? level.buy_quote : level.buy, sell = quote ? level.sell_quote : level.sell;
+  const mode = $('fpMode').value;
+  if (mode === 'bidask') return `${ofNum(sell)} × ${ofNum(buy)}`;
+  if (mode === 'delta') return ofNum(buy - sell);
+  if (mode === 'volume') return ofNum(buy + sell);
+  if (mode === 'trades') return ofNum(level.count);
+  return ofNum((buy + sell) / level.count);
+}
+function renderFootprint() {
+  const d = footprintData;
+  if (!d || !d.bars.length) { if (d) $('fpStatus').textContent = 'No matching trades.'; return; }
+  const count = Number($('fpBars').value);
+  fpEnd = Math.max(1, Math.min(fpEnd, d.bars.length));
+  const begin = Math.max(0, fpEnd - count), visible = d.bars.slice(begin, fpEnd);
+  // Bound DOM size, while retaining actual observed price buckets (no invented gaps).
+  const totals = new Map();
+  visible.forEach(b => b.levels.forEach(l => totals.set(l.price, (totals.get(l.price) || 0) + l.volume)));
+  const prices = [...totals].sort((a,b) => b[1]-a[1]).slice(0,200).map(([p]) => p).sort((a,b) => b-a);
+  const lookup = visible.map(b => new Map(b.levels.map(l => [l.price,l])));
+  const maxVolumes = visible.map(b => b.levels.reduce((max, level) => Math.max(max, level.volume), 0));
+  const maxDisplayed = visible.map(b => b.levels.reduce((max, level) => Math.max(max, $('fpUnit').value === 'quote' ? level.buy_quote + level.sell_quote : level.volume), 0));
+  $('fpStatus').textContent = `Showing bars ${begin+1}–${fpEnd} of ${d.bars.length}; ${prices.length}/${totals.size} observed price buckets shown. ${d.bar_type === 'time' ? 'Time bars are sample-only; last bar may be partial.' : 'Volume/range bars start at the first loaded record, can overshoot and the last may be partial.'}`;
+  let html = `<table><thead><tr><th>Price bucket ≥</th>${visible.map((b,i) => `<th><button data-fp-index="${begin+i}" style="white-space:nowrap">${esc(ofTime(b.start))}</button><br><span class="muted">O ${ofNum(b.open)} C ${ofNum(b.close)}${b.complete === false ? ' · partial' : ''}</span></th>`).join('')}</tr></thead><tbody>`;
+  for (const price of prices) {
+    html += `<tr><th>${esc(ofNum(price))}</th>`;
+    for (let i=0; i<visible.length; i++) {
+      const l = lookup[i].get(price), b = visible[i];
+      if (!l) { html += '<td></td>'; continue; }
+      const strength = Math.min(0.8, 0.12 + 0.68 * l.volume / (maxVolumes[i] || 1));
+      const color = l.buy > l.sell * 1.1 ? `rgba(46,160,67,${strength})` : l.sell > l.buy * 1.1 ? `rgba(248,81,73,${strength})` : `rgba(110,118,129,${strength})`;
+      const displayedVolume = $('fpUnit').value === 'quote' ? l.buy_quote + l.sell_quote : l.volume;
+      const width = Math.max(1, Math.min(100, Math.round(100 * displayedVolume / (maxDisplayed[i] || 1))));
+      const background = $('fpMode').value === 'volume' ? `linear-gradient(90deg,${color} ${width}%, transparent ${width}%)` : color;
+      const mark = $('fpImbalance').checked && (l.buy_stacked || l.sell_stacked) ? ' ▣' : $('fpImbalance').checked && (l.buy_imbalance || l.sell_imbalance) ? ' ◆' : '';
+      const poc = $('fpPoc').checked && b.bar_profile && b.bar_profile.available && b.bar_profile.poc === price;
+      html += `<td style="white-space:nowrap;text-align:center;background:${background};${poc ? 'outline:2px solid #d29922;' : ''}" title="${esc(`Price ${ofNum(price)}; sells ${ofNum(l.sell)}; buys ${ofNum(l.buy)}; ${l.count} records`)}">${esc(fpValues(l) + mark)}</td>`;
+    }
+    html += '</tr>';
+  }
+  $('fpGrid').innerHTML = html + '</tbody></table>';
+  let cvd = 0;
+  const paneRows = visible.map(b => { cvd += b.delta; const row = [ofTime(b.start)];
+    if ($('fpVolumePane').checked) row.push(ofNum(b.volume));
+    if ($('fpDeltaPane').checked) row.push(ofNum(b.delta));
+    if ($('fpCvdPane').checked) row.push(ofNum(cvd));
+    return row; });
+  const headers = ['Bar UTC'];
+  if ($('fpVolumePane').checked) headers.push('Volume (base)');
+  if ($('fpDeltaPane').checked) headers.push('Delta (base)');
+  if ($('fpCvdPane').checked) headers.push('Visible CVD (base)');
+  $('fpPanes').innerHTML = orderflowTable(headers,paneRows);
+  renderFootprintDetails();
+}
+function renderFootprintDetails() {
+  const b = footprintData && footprintData.bars[fpSelected];
+  if (!b) { $('fpDetails').textContent = 'Click a bar header to inspect its details.'; return; }
+  const p = b.bar_profile;
+  const profile = p && p.available && p.poc !== null ? `POC ${ofNum(p.poc)}; 70% value area ${ofNum(p.value_area_low)}–${ofNum(p.value_area_high_exclusive)} (high exclusive)` : 'POC/value area unavailable';
+  $('fpDetails').textContent = `${ofTime(b.start)} · O ${ofNum(b.open)} H ${ofNum(b.high)} L ${ofNum(b.low)} C ${ofNum(b.close)} · volume ${ofNum(b.volume)} · delta ${ofNum(b.delta)} · ${b.trade_size.count} records · ${profile}`;
+}
+
+// ===========================================================================
+// MarketTrace tab — read-only MCP feed (markettrace.ai), with attribution
+// ===========================================================================
+let _mtStarted = false;
+
+function mtFlatten(value, prefix, rows, depth) {
+  if (rows.length > 200) return;
+  if (value === null || value === undefined) { rows.push([prefix || "—", "null"]); return; }
+  if (typeof value !== "object") { rows.push([prefix || "value", String(value)]); return; }
+  if (Array.isArray(value)) {
+    if (!value.length) { rows.push([prefix, "[]"]); return; }
+    value.slice(0, 8).forEach((v, i) => mtFlatten(v, `${prefix}[${i}]`, rows, depth + 1));
+    if (value.length > 8) rows.push([prefix, `${value.length} items (first 8 shown)`]);
+    return;
+  }
+  const entries = Object.entries(value);
+  if (!entries.length) { rows.push([prefix, "{}"]); return; }
+  if (depth >= 4) { rows.push([prefix, JSON.stringify(value).slice(0, 200)]); return; }
+  for (const [k, v] of entries) mtFlatten(v, prefix ? `${prefix}.${k}` : k, rows, depth + 1);
+}
+
+async function mtStatus() {
+  const el = $("mtStatus");
+  try {
+    const r = await fetch("/api/markettrace/status");
+    const d = await r.json();
+    el.textContent = d.configured
+      ? `configured · ${d.endpoint}`
+      : `not configured — set MARKETTRACE_BEARER (see ${d.docs})`;
+  } catch (e) {
+    el.textContent = "status unavailable: " + e.message;
+  }
+}
+
+async function mtLoad(kind) {
+  const sym = encodeURIComponent($("mtSymbol").value);
+  const cfg = {
+    state: { url: `/api/markettrace/market-state?symbol=${sym}`, out: "mtStateOut" },
+    funding: { url: `/api/markettrace/funding?symbol=${sym}`, out: "mtFundingOut" },
+    liq: { url: `/api/markettrace/liquidations?symbol=${sym}&window_s=3600`, out: "mtLiqOut" },
+    profile: { url: `/api/markettrace/volume-profile?symbol=${sym}&days=7`, out: "mtProfileOut" },
+  }[kind];
+  const out = $(cfg.out);
+  out.className = "table-wrap muted";
+  out.textContent = "Loading from MarketTrace…";
+  try {
+    const r = await fetch(cfg.url);
+    const d = await r.json();
+    if (!r.ok || d.error) throw new Error(d.error || `HTTP ${r.status}`);
+    const rows = [];
+    mtFlatten(d.data, "", rows, 0);
+    out.innerHTML = `<p class="muted">Source: ${esc(d.source)} · tool ${esc(d.tool)} · ${esc(d.symbol)} · endpoint ${esc(d.endpoint)}</p>`
+      + orderflowTable(["Field", "Value"], rows)
+      + `<p class="muted">${esc(d.notice)}</p>`;
+  } catch (e) {
+    out.className = "";
+    out.innerHTML = `<span class="err">${esc(e.message)}</span>`;
+  }
+}
+
+function initMarketTrace() {
+  if (_mtStarted) return;
+  _mtStarted = true;
+  $("mtState").addEventListener("click", () => mtLoad("state"));
+  $("mtFunding").addEventListener("click", () => mtLoad("funding"));
+  $("mtLiq").addEventListener("click", () => mtLoad("liq"));
+  $("mtProfile").addEventListener("click", () => mtLoad("profile"));
+  $("mtStatusRefresh").addEventListener("click", mtStatus);
+  mtStatus();
+}
+
+// Saved workspace layouts. Snapshots / CSV files are intentionally not saved.
+const WS_TABS = {backtest:'tabBacktest', charts:'tabCharts', orderflow:'tabOrderflow', live:'tabLive', markettrace:'tabMarketTrace'};
+const WS_CONTROLS = ['ofSource','ofSymbol','ofStep','ofInterval','ofMin','ofMax','ofSide','ofStart','ofEnd','ofRatio','ofStack','ofMarker','ofSessionHour','ofTpoMinutes','ofBarType','ofThreshold','fpMode','fpUnit','fpBars','fpPoc','fpImbalance','fpVolumePane','fpDeltaPane','fpCvdPane','wsLink','mtSymbol'];
+const wsHashId = new URLSearchParams(location.hash.slice(1)).get('workspace');
+let workspaceId = /^[a-z0-9-]{1,64}$/.test(wsHashId || '') ? wsHashId : 'main';
+let workspaceReady = false;
+let initialBacktestStarted = false;
+function currentWorkspaceTab() {
+  const active = document.querySelector('#workspaceTabs .tab.active');
+  return Object.keys(WS_TABS).find(k => WS_TABS[k] === active?.id) || 'backtest';
+}
+function captureWorkspace() {
+  return {name:$('wsName').value.trim(), group:$('wsGroup').value.trim(), tab:currentWorkspaceTab(),
+    tab_order:[...$('workspaceTabs').children].map(el => Object.keys(WS_TABS).find(k => WS_TABS[k] === el.id)),
+    controls:Object.fromEntries(WS_CONTROLS.map(id => [id,$(id).type === 'checkbox' ? String($(id).checked) : $(id).value]))};
+}
+async function workspaceRequest(url, options) {
+  const response = await fetch(url, options);
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error || 'Workspace request failed');
+  return data;
+}
+async function refreshWorkspaceList() {
+  const result = await workspaceRequest('/api/workspaces');
+  const select = $('wsSaved'), previous = select.value;
+  select.replaceChildren();
+  for (const item of result.workspaces) {
+    const option = document.createElement('option');
+    option.value = item.id;
+    option.textContent = (item.group ? item.group + ' · ' : '') + item.name;
+    select.appendChild(option);
+  }
+  if (previous && [...select.options].some(o => o.value === previous)) select.value = previous;
+  else if ([...select.options].some(o => o.value === workspaceId)) select.value = workspaceId;
+}
+async function saveWorkspace(id, state) {
+  await workspaceRequest(`/api/workspaces/${encodeURIComponent(id)}`, {method:'PUT', headers:{'Content-Type':'application/json'}, body:JSON.stringify(state)});
+}
+function applyWorkspace(state) {
+  $('wsName').value = state.name; $('wsGroup').value = state.group;
+  for (const id of WS_CONTROLS) if (Object.hasOwn(state.controls, id)) {
+    if ($(id).type === 'checkbox') $(id).checked = state.controls[id] === 'true';
+    else $(id).value = state.controls[id];
+  }
+  $('ofInterval').disabled = $('ofBarType').value !== 'time';
+  for (const tab of state.tab_order) if (WS_TABS[tab]) $('workspaceTabs').appendChild($(WS_TABS[tab]));
+  switchTab(state.tab);
+}
+function workspaceNewId() {
+  return 'ws-' + (globalThis.crypto && crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + '-' + Math.random().toString(36).slice(2));
+}
+function desktopBridge() { return window.pywebview && window.pywebview.api && window.pywebview.api.open_workspace; }
+async function openWorkspaceWindow(id, popup) {
+  if (desktopBridge()) {
+    if (popup) popup.close();
+    await window.pywebview.api.open_workspace(id);
+  } else if (popup) popup.location.replace(`${location.origin}/#workspace=${encodeURIComponent(id)}`);
+  else if (!window.open(`/#workspace=${encodeURIComponent(id)}`, '_blank', 'width=1200,height=850')) throw new Error('Window blocked; allow pop-ups for AstroTrade.');
+}
+// Opt-in same-origin link. Only venue, symbol and interval are shared;
+// snapshots and files never travel through the channel.
+const groupSender = workspaceNewId();
+let groupChannel = null;
+function validVenueSymbol(venue, symbol) {
+  return venue === 'binance' ? /^[A-Z0-9]{3,25}$/.test(symbol) :
+    venue === 'coinbase' ? /^[A-Z0-9]{2,20}-[A-Z0-9]{2,20}$/.test(symbol) : false;
+}
+function clearOrderflowForChangedSettings(message) {
+  orderflowRequest++;
+  clearFootprint();
+  $('ofSummary').textContent = '';
+  for (const id of ['ofBook','ofProfile','ofSessions','ofSessionLevels','ofTpo','ofFootprint','ofStudies','ofMarkers','ofTape']) $(id).textContent = 'No data loaded.';
+  $('ofStatus').textContent = message;
+}
+function receiveGroupSettings(msg) {
+  if (!msg || msg.version !== 1 || msg.sender === groupSender || !$('wsLink').checked) return;
+  if (!msg.group || msg.group !== $('wsGroup').value.trim()) return;
+  if (typeof msg.symbol !== 'string' || !['60','180','300','900','1800','3600','7200','14400'].includes(msg.interval)) return;
+  const symbol = msg.symbol.toUpperCase();
+  if (!validVenueSymbol(msg.venue, symbol)) return;
+  if ($('ofSource').value === msg.venue && $('ofSymbol').value === symbol && $('ofInterval').value === msg.interval) return;
+  $('ofSource').value = msg.venue; $('ofSymbol').value = symbol; $('ofInterval').value = msg.interval;
+  // Do not leave an old snapshot displayed under new settings.
+  clearOrderflowForChangedSettings('Linked venue, symbol or interval changed. Reload the snapshot.');
+  $('wsStatus').textContent = 'Group settings received. Reload the snapshot to update data.';
+}
+function publishGroupSettings(showError = false) {
+  if (!$('wsLink').checked || !$('wsGroup').value.trim()) {
+    if (showError) $('wsStatus').textContent = 'Enter a group and enable linking first.';
+    return;
+  }
+  const venue = $('ofSource').value, symbol = $('ofSymbol').value.trim().toUpperCase(), interval = $('ofInterval').value;
+  if (!validVenueSymbol(venue, symbol) || !['60','180','300','900','1800','3600','7200','14400'].includes(interval)) {
+    if (showError) $('wsStatus').textContent = 'Enter a valid venue, symbol and interval before sharing.';
+    return;
+  }
+  const message = {version:1, sender:groupSender, group:$('wsGroup').value.trim(), venue, symbol, interval, nonce:Math.random()};
+  try {
+    if (groupChannel) groupChannel.postMessage(message);
+    else localStorage.setItem('astrotrade-group-event', JSON.stringify(message));
+    if (showError) $('wsStatus').textContent = 'Settings shared with linked windows in this group.';
+  } catch(e) { $('wsStatus').textContent = 'Could not share settings between windows.'; }
+}
+async function initWorkspace() {
+  try {
+    if (typeof BroadcastChannel !== 'undefined') {
+      groupChannel = new BroadcastChannel('astrotrade-workspace-groups-v1');
+      groupChannel.onmessage = e => receiveGroupSettings(e.data);
+    }
+  } catch (_) { groupChannel = null; }
+  if (!groupChannel) window.addEventListener('storage', e => { if (e.key === 'astrotrade-group-event' && e.newValue) { try { receiveGroupSettings(JSON.parse(e.newValue)); } catch (_) {} } });
+  $('wsShare').addEventListener('click', () => publishGroupSettings(true));
+  $('ofSource').addEventListener('change', () => {
+    if ($('ofSource').value === 'coinbase' && $('ofSymbol').value === 'BTCUSDT') $('ofSymbol').value = 'BTC-USD';
+    else if ($('ofSource').value === 'binance' && $('ofSymbol').value === 'BTC-USD') $('ofSymbol').value = 'BTCUSDT';
+    clearOrderflowForChangedSettings('Venue changed. Reload the snapshot.');
+    publishGroupSettings();
+  });
+  for (const id of ['ofSymbol','ofInterval']) $(id).addEventListener('change', () => {
+    clearOrderflowForChangedSettings('Settings changed. Reload the snapshot.');
+    publishGroupSettings();
+  });
+  for (const id of ['ofStep','ofMin','ofMax','ofSide','ofStart','ofEnd','ofRatio','ofStack','ofMarker','ofSessionHour','ofTpoMinutes','ofBarType','ofThreshold']) $(id).addEventListener('change', () => {
+    $('ofInterval').disabled = $('ofBarType').value !== 'time';
+    clearOrderflowForChangedSettings('Filters changed. Reload the snapshot.');
+  });
+  for (const tab of document.querySelectorAll('#workspaceTabs .tab')) {
+    tab.draggable = true;
+    tab.addEventListener('dragstart', e => e.dataTransfer.setData('text/plain', tab.id));
+    tab.addEventListener('dragover', e => e.preventDefault());
+    tab.addEventListener('drop', e => {
+      e.preventDefault(); const dragged = $(e.dataTransfer.getData('text/plain'));
+      if (dragged && dragged.parentNode === $('workspaceTabs') && dragged !== tab) {
+        $('workspaceTabs').insertBefore(dragged, e.clientX < tab.getBoundingClientRect().left + tab.offsetWidth / 2 ? tab : tab.nextSibling);
+      }
+    });
+  }
+  $('wsLeft').onclick = () => { const t = $(WS_TABS[currentWorkspaceTab()]); if (t.previousElementSibling) t.parentNode.insertBefore(t,t.previousElementSibling); };
+  $('wsRight').onclick = () => { const t = $(WS_TABS[currentWorkspaceTab()]); if (t.nextElementSibling) t.parentNode.insertBefore(t.nextElementSibling,t); };
+  $('wsSave').onclick = async () => { try { await saveWorkspace(workspaceId, captureWorkspace()); await refreshWorkspaceList(); $('wsStatus').textContent = 'Workspace saved. Snapshots and CSV files are not saved.'; } catch(e) { $('wsStatus').textContent = e.message; } };
+  $('wsNew').onclick = async () => {
+    const bridge = desktopBridge(), popup = bridge ? null : window.open('about:blank', '_blank', 'width=1200,height=850');
+    if (!bridge && !popup) { $('wsStatus').textContent = 'Window blocked; allow pop-ups for AstroTrade.'; return; }
+    try { const id = workspaceNewId(); const state = captureWorkspace(); state.name = state.name + ' copy'; if (state.name.length > 80) state.name = state.name.slice(0,80); await saveWorkspace(id,state); await openWorkspaceWindow(id,popup); await refreshWorkspaceList(); $('wsStatus').textContent = 'Opened a copy. Drag the new window to another monitor if desired.'; }
+    catch(e) { if (popup) popup.close(); $('wsStatus').textContent = e.message; }
+  };
+  $('wsOpen').onclick = async () => { try { if (!$('wsSaved').value) throw new Error('Choose a saved workspace.'); await openWorkspaceWindow($('wsSaved').value); } catch(e) { $('wsStatus').textContent = e.message; } };
+  $('wsDelete').onclick = async () => { try { const id = $('wsSaved').value; if (!id) throw new Error('Choose a saved workspace.'); if (id === workspaceId) throw new Error('Cannot delete the workspace open in this window.'); if (!confirm('Delete the selected saved workspace?')) return; await workspaceRequest(`/api/workspaces/${encodeURIComponent(id)}`, {method:'DELETE'}); await refreshWorkspaceList(); $('wsStatus').textContent = 'Saved workspace deleted.'; } catch(e) { $('wsStatus').textContent = e.message; } };
+  try {
+    const response = await fetch(`/api/workspaces/${encodeURIComponent(workspaceId)}`);
+    if (response.ok) applyWorkspace(await response.json());
+    else if (response.status !== 404) throw new Error('Could not load saved workspace.');
+    else if (workspaceId !== 'main') $('wsStatus').textContent = 'Saved workspace not found; showing defaults.';
+    await refreshWorkspaceList();
+  } catch(e) { $('wsStatus').textContent = e.message; }
+  workspaceReady = true;
+}
+
+// Alpha Vantage daily research data is intentionally separate from order flow.
+let EQUITY_DATA = null;
+let equityRequest = 0;
+function drawEquityChart() {
+  const canvas = $('equityChart');
+  setupCanvas(canvas);
+  const ctx = canvas.getContext('2d'), rect = canvas.getBoundingClientRect(), W = rect.width, H = rect.height;
+  if (!EQUITY_DATA || !EQUITY_DATA.bars.length || W < 80 || H < 60) return;
+  const bars = EQUITY_DATA.bars, values = bars.map(b => b.close);
+  let lo = Math.min(...values), hi = Math.max(...values);
+  if (hi === lo) { lo -= 1; hi += 1; }
+  const x = i => 55 + (W - 70) * i / Math.max(1, bars.length - 1);
+  const y = v => 12 + (H - 36) * (hi - v) / (hi - lo);
+  ctx.strokeStyle = '#58a6ff'; ctx.lineWidth = 2; ctx.beginPath();
+  values.forEach((v,i) => i === 0 ? ctx.moveTo(x(i),y(v)) : ctx.lineTo(x(i),y(v))); ctx.stroke();
+  ctx.fillStyle = '#8b949e'; ctx.font = '11px sans-serif';
+  ctx.fillText(ofNum(hi), 2, 16); ctx.fillText(ofNum(lo), 2, H - 24);
+  ctx.fillText(bars[0].date, 55, H - 4);
+  ctx.textAlign = 'right'; ctx.fillText(bars[bars.length-1].date, W - 10, H - 4); ctx.textAlign = 'left';
+}
+async function loadEquity() {
+  const requestId = ++equityRequest;
+  EQUITY_DATA = null; setupCanvas($('equityChart'));
+  $('equityStatus').textContent = 'Loading daily bars…'; $('equityTable').textContent = 'No daily bars loaded.';
+  try {
+    const params = new URLSearchParams({symbol:$('equitySymbol').value});
+    const response = await fetch(`/api/market/alpha-daily?${params}`);
+    const data = await response.json();
+    if (requestId !== equityRequest) return;
+    if (!response.ok) throw new Error(data.error || 'Daily data request failed.');
+    EQUITY_DATA = data;
+    $('equityStatus').textContent = `${data.source} · ${data.symbol} · ${data.bars.length} bars · ${data.notice}`;
+    $('equityTable').innerHTML = orderflowTable(['Date','Open','High','Low','Close','Volume'], data.bars.slice().reverse().map(b => [b.date,ofNum(b.open),ofNum(b.high),ofNum(b.low),ofNum(b.close),ofNum(b.volume)]));
+    drawEquityChart();
+  } catch(e) { if (requestId === equityRequest) $('equityStatus').textContent = `Could not load: ${e.message}`; }
 }
 
 init();

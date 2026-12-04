@@ -17,7 +17,7 @@ heavy calculations, chart rendering or external market-data services.
 3. Windows 10/11 64-bit and Microsoft Edge WebView2 Runtime are required. If
    WebView2 is missing, install it from Microsoft's official WebView2 page.
    The build is unsigned, so Windows SmartScreen may show a warning.
-4. Close the window to stop the local server. Uploaded CSV files and cached
+4. Close all AstroTrade windows to stop the local server. Uploaded CSV files and cached
    data live in `%LOCALAPPDATA%\AstroTrade\uploads` and `cache`. The WebView
    profile is stored under `%LOCALAPPDATA%\AstroTrade\webview`. Existing web
    app uploads/cache are not automatically migrated; copy files if needed.
@@ -36,7 +36,11 @@ powershell -ExecutionPolicy Bypass -File .\build_windows.ps1
 ```
 
 The script installs dependencies in `.venv-windows`, builds a one-folder app at
-`dist\AstroTrade`, and smoke-tests the packaged local server and chart API.
+`dist\AstroTrade`, and smoke-tests the packaged app across the dashboard's
+offline feature APIs: chart types and chart data, datasets, the ephemeris
+calendar, a full synthetic backtest, workspaces and the MarketTrace status —
+plus explicit imports of every feature module (order flow, profiles, free
+market data, MarketTrace, workspaces), so a missing module fails the build.
 Zip or copy the **entire** folder to distribute it. PyInstaller must build on
 Windows for a Windows executable; building on Linux will not create a Windows
 `.exe`. For development, install `requirements-desktop.txt` and run
@@ -47,3 +51,24 @@ smoke-tests it, and uploads a zip. Artifact availability depends on Actions
 being enabled and the run succeeding; artifacts expire after 30 days. The smoke
 test checks packaged imports and HTTP endpoints but does not verify an
 interactive WebView window, actual chart responsiveness, or live data feeds.
+
+## What is included in the executable
+
+The whole dashboard ships in one bundle: backtest engine and strategies,
+charts (all chart types, indicators, drawings), order flow and footprint,
+session TPO/volume profiles, workspaces, free market-data adapters
+(Alpha Vantage, Binance/Coinbase snapshots) and the MarketTrace tab. The
+dashboard HTML/JS lives inside `astro_trade/app.py`, so UI changes are
+packaged automatically; new modules under `astro_trade/` are picked up by
+PyInstaller's import analysis and are covered by the packaged smoke test.
+
+Runtime notes for the packaged app:
+
+- Live/online panels (live prices, order-flow snapshots, panchang,
+  Alpha Vantage, MarketTrace) still need internet access on the target PC.
+- The MarketTrace tab additionally needs the `MARKETTRACE_BEARER`
+  environment variable (set it as a Windows user variable before
+  launching; see MARKETTRACE.md). Without it the tab shows an honest
+  "not configured" error — no fake data.
+- Uploaded CSVs, backtest cache and workspaces are stored under
+  `%LOCALAPPDATA%\AstroTrade\` (`uploads`, `cache`, `workspaces`).

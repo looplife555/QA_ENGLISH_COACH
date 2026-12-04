@@ -10,7 +10,7 @@ from urllib.request import HTTPCookieProcessor, Request, build_opener
 
 from desktop_astro_trade import LocalServer, configure_data_directory
 from unittest.mock import patch
-from astro_trade.app import app
+from astro_trade.app import app, HTML_PAGE
 
 
 class DesktopServerTests(unittest.TestCase):
@@ -55,9 +55,16 @@ class DesktopServerTests(unittest.TestCase):
         finally:
             second.close()
 
+    def test_smoke_checks_cover_feature_endpoints(self):
+        # Same checks the packaged --smoke-test runs: every offline feature
+        # API (charts, datasets, calendar, backtest, workspaces, MarketTrace)
+        # must answer through the desktop server.
+        from desktop_astro_trade import run_smoke_checks
+        run_smoke_checks(self.server)
+
     def test_data_directory_is_writable_and_independent_of_bundle(self):
         with tempfile.TemporaryDirectory() as directory:
-            with patch.dict(os.environ, {"LOCALAPPDATA": directory}, clear=True):
+            with patch.dict(os.environ, {"LOCALAPPDATA": directory}, clear=True), patch('desktop_astro_trade.sys.platform', 'win32'):
                 base = configure_data_directory()
                 self.assertEqual(base, Path(directory) / "AstroTrade")
                 self.assertEqual(os.environ["ASTRO_CACHE_DIR"], str(base / "cache"))
@@ -69,8 +76,10 @@ class DesktopServerTests(unittest.TestCase):
         node = shutil.which("node")
         if not node:
             self.skipTest("Node is not installed")
-        source = Path("astro_trade/app.py").read_text(encoding="utf-8")
-        script = source.split("<script>", 1)[1].split("</script>", 1)[0]
+        # Check the *served* page: escapes inside the triple-quoted Python
+        # string are evaluated before the browser sees them, so checking the
+        # raw source text can miss a script that is broken at runtime.
+        script = HTML_PAGE.split("<script>", 1)[1].split("</script>", 1)[0]
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "dashboard.js"
             path.write_text(script, encoding="utf-8")
