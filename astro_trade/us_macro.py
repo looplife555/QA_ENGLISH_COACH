@@ -33,6 +33,18 @@ REL_FRAC = 0.02
 IMPACT_MULTIPLIER = {'High': 1.0, 'Medium': 0.55, 'Low': 0.3}
 BUY_THRESHOLD = 0.35
 SELL_THRESHOLD = -0.35
+Z_WINDOW = 36
+Z_MIN_OBS = 12
+FIRE_Z = 1.0
+FIRE_MIN_WEIGHT = 0.3
+COMPOSITE_HALF_LIFE = 7.0
+COMPOSITE_WINDOW_DAYS = 60
+COMPOSITE_THRESHOLD = 0.3
+REGIME_WINDOW = 60
+REGIME_THRESHOLD = 0.25
+REGIME_TTL = 3600.0
+TE_TTL = 1800.0
+TE_URL = 'https://api.tradingeconomics.com/calendar'
 
 # alias (normalized title, unit) -> indicator id. Matching is exact after
 # normalization so "CPI m/m" never silently scores as the CPI y/y row.
@@ -61,6 +73,13 @@ INDICATORS = [
      'aliases': [('cpi y/y', 'y/y')],
      'actuals': [{'src': 'bls', 'series': 'CUSR0000SA0', 'kind': 'yoy', 'freq': 'M',
                   'offset': 1}]},
+    {'id': 'cpi_core', 'label': 'Core CPI MoM', 'category': 'inflation', 'direction': -1,
+     'weight': 1.0, 'scale': 0.1, 'freq': 'M', 'offset': 1,
+     'aliases': [('core cpi m/m', 'm/m'), ('core cpi y/y', 'y/y')],
+     'actuals': [{'src': 'bls', 'series': 'CUSR0000SA0L1E', 'kind': 'mom', 'freq': 'M',
+                  'offset': 1, 'unit': 'm/m'},
+                 {'src': 'bls', 'series': 'CUSR0000SA0L1E', 'kind': 'yoy', 'freq': 'M',
+                  'offset': 1, 'unit': 'y/y'}]},
     {'id': 'ppi', 'label': 'PPI YoY', 'category': 'inflation', 'direction': -1,
      'weight': 0.8, 'scale': 0.5, 'freq': 'M', 'offset': 1,
      'aliases': [('ppi y/y', 'y/y')],
@@ -118,8 +137,26 @@ INDICATORS = [
 ]
 
 BY_ID = {item['id']: item for item in INDICATORS}
-_cache = {'ff': (0.0, None), 'bls': (0.0, None), 'fred': (0.0, None), 'history': None,
-          'last_error': {}}
+
+# Regime classification: 'I' indicators keep their bearish-on-hot sign in every
+# regime; 'G' indicators flip sign in an inflation regime (strong growth data
+# becomes hawkish/bearish, weak labor becomes dovish/bullish). `inv` marks
+# indicators where a higher print means a weaker economy.
+INFLATION_IDS = {'cpi', 'cpi_core', 'ppi', 'pce', 'wage'}
+INVERTED_IDS = {'unemp', 'claims'}
+CONTEXT_IDS = {'adp', 'hpi', 'mba'}
+for _item in INDICATORS:
+    _item['regime_type'] = 'I' if _item['id'] in INFLATION_IDS else 'G'
+    _item['inv'] = _item['id'] in INVERTED_IDS
+    _item['context'] = _item['id'] in CONTEXT_IDS
+# Context-only indicators (weak release-day alpha) can never flip a day verdict.
+BY_ID['adp']['weight'] = 0.2
+BY_ID['hpi']['weight'] = 0.1
+BY_ID['mba']['weight'] = 0.1
+
+_cache = {'ff': (0.0, None), 'bls': (0.0, None), 'fred': (0.0, None),
+          'te': (0.0, None), 'history': None, 'last_error': {}}
+_regime_cache = {'stamp': 0.0, 'dataset': None, 'value': None}
 
 
 class MacroError(ValueError):
@@ -138,8 +175,10 @@ def reset_state():
     _cache['ff'] = (0.0, None)
     _cache['bls'] = (0.0, None)
     _cache['fred'] = (0.0, None)
+    _cache['te'] = (0.0, None)
     _cache['history'] = None
     _cache['last_error'] = {}
+    _regime_cache.update(stamp=0.0, dataset=None, value=None)
 
 
 def _http_json(url, method='GET', body=None, headers=None, timeout=TIMEOUT):
@@ -298,8 +337,12 @@ def _series_points(spec):
     """Transform a provider series into {ref_key: value} for one actuals spec."""
     src = spec['src']
     if src == 'bls':
+        if not _cache['bls'][1]:
+            fetch_bls()
         raw = _cache['bls'][1]
     else:
+        if not _cache['fred'][1]:
+            fetch_fred()
         raw = _cache['fred'][1]
     if not raw:
         return {}
@@ -347,6 +390,62 @@ def _bls_key(entry):
     if not re.fullmatch(r'M\d{2}', period) or not str(year).isdigit():
         return None
     return f'{int(year):04d}-{period[1:]}'
+
+
+def fetch_te(force=False):
+    """Optional Trading Economics calendar rows (PMI/ADP/MBA actuals).
+
+    Requires TRADINGECONOMICS_API_KEY. The adapter is defensive: any
+    unexpected payload is surfaced as an honest error, never guessed at.
+    """
+    key = os.environ.get('TRADINGECONOMICS_API_KEY', '').strip()
+    now = time.time()
+    stamp, cached = _cache['te']
+    if not key:
+        _cache['last_error']['te'] = 'TRADINGECONOMICS_API_KEY not set'
+        return cached[1] if cached else {}
+    if not force and cached is not None and now - stamp < TE_TTL:
+        return cached[1]
+    today = datetime.now(timezone.utc).date()
+    url = (f'{TE_URL}?c={key}&d1={(today - timedelta(days=7)).isoformat()}'
+           f'&d2={(today + timedelta(days=14)).isoformat()}&country=united%20states')
+    try:
+        payload = _http_json(url)
+    except (MacroError, HTTPError, URLError, OSError, ValueError) as exc:
+        _cache['last_error']['te'] = str(exc)
+        return cached[1] if cached else {}
+    if isinstance(payload, dict):
+        message = (payload.get('Message') or payload.get('Error')
+                   or payload.get('error') or json.dumps(payload)[:160])
+        _cache['last_error']['te'] = f'Trading Economics: {message}'
+        return cached[1] if cached else {}
+    if not isinstance(payload, list):
+        _cache['last_error']['te'] = 'unexpected Trading Economics payload'
+        return cached[1] if cached else {}
+    rows = {}
+    for row in payload:
+        if not isinstance(row, dict):
+            continue
+        country = str(row.get('Country') or '').strip().lower()
+        if country and country not in ('united states', 'usa', 'us'):
+            continue
+        title, date_text = row.get('Event'), row.get('Date')
+        actual = parse_number(row.get('Actual'))
+        if not title or not date_text or actual is None:
+            continue
+        mapped = map_event({'title': title})
+        if mapped is None:
+            continue
+        utc_day = str(date_text)[:10]
+        if len(utc_day) != 10 or utc_day[4] != '-':
+            continue
+        rows[(mapped[0], mapped[1], utc_day)] = {
+            'actual': actual,
+            'forecast': parse_number(row.get('Forecast')),
+            'previous': parse_number(row.get('Previous'))}
+    _cache['te'] = (now, rows)
+    _cache['last_error'].pop('te', None)
+    return rows
 
 
 def fetch_bls(force=False):
@@ -399,7 +498,7 @@ def fetch_fred(force=False):
     if not force and cached is not None and now - stamp < PROVIDER_TTL:
         return cached
     series_ids = sorted({spec['series'] for item in INDICATORS for spec in item['actuals']
-                         if spec['src'] == 'fred'})
+                         if spec['src'] == 'fred'} | {'DGS10'})
     result = {}
     errors = []
     start = (datetime.now(timezone.utc) - timedelta(days=365 * 4)).date().isoformat()
@@ -466,6 +565,11 @@ def _match_actual(spec, release_date, ff_previous):
 def _attach_actual(event, indicator, unit, release_dt, now_ts):
     if release_dt.timestamp() > now_ts + 60:
         return None  # never pre-commit an actual before the release time
+    te_rows = _cache['te'][1] or {}
+    te_hit = te_rows.get((indicator['id'], unit,
+                          release_dt.astimezone(timezone.utc).date().isoformat()))
+    if te_hit is not None:
+        return te_hit['actual'], 'te', None
     forecast = parse_number(event.get('forecast'))
     previous = parse_number(event.get('previous'))
     for spec in indicator['actuals']:
@@ -491,21 +595,44 @@ def _default_unit(spec):
     return 'level'
 
 
-def score_event(indicator, actual, forecast, previous, impact):
+def rolling_z(prior_surprises, surprise):
+    """Standardize a surprise against the indicator's own recent surprises.
+
+    Uses the last up to Z_WINDOW prior surprises (Z_MIN_OBS required);
+    returns None until history is deep enough so early data falls back to
+    the fixed per-indicator scale.
+    """
+    priors = [value for value in prior_surprises if value is not None][-Z_WINDOW:]
+    if len(priors) < Z_MIN_OBS:
+        return None
+    mean = sum(priors) / len(priors)
+    variance = sum((value - mean) ** 2 for value in priors) / (len(priors) - 1)
+    sd = variance ** 0.5
+    if not math.isfinite(sd) or sd <= 0:
+        return None
+    z = surprise / sd
+    return z if math.isfinite(z) else None
+
+
+def score_event(indicator, actual, forecast, previous, impact, z=None):
+    """Return (surprise, quality, contribution, norm); z overrides the scale."""
     if actual is None or forecast is None:
-        return None, None, None
+        return None, None, None, None
     surprise = actual - forecast
-    scale = max(float(indicator['scale']),
-                REL_FRAC * max(abs(forecast), abs(previous or 0.0)))
-    normalized = max(-3.0, min(3.0, surprise / scale)) if scale else 0.0
+    if z is not None:
+        normalized = max(-3.0, min(3.0, z))
+    else:
+        scale = max(float(indicator['scale']),
+                    REL_FRAC * max(abs(forecast), abs(previous or 0.0)))
+        normalized = max(-3.0, min(3.0, surprise / scale)) if scale else 0.0
     quality = math.tanh(normalized)
     contribution = (indicator['weight']
                     * IMPACT_MULTIPLIER.get(str(impact or 'Medium'), 0.3)
                     * indicator['direction'] * quality)
-    return surprise, quality, contribution
+    return surprise, quality, contribution, normalized
 
 
-def evaluate_event(raw, indicator_id, unit, now_ts=None):
+def evaluate_event(raw, indicator_id, unit, now_ts=None, prior_history=None):
     now_ts = now_ts if now_ts is not None else time.time()
     indicator = BY_ID[indicator_id]
     try:
@@ -521,9 +648,21 @@ def evaluate_event(raw, indicator_id, unit, now_ts=None):
         actual, actual_source, ref = attached
     else:
         actual, actual_source, ref = None, None, None
-    surprise, quality, contribution = score_event(indicator, actual, forecast, previous,
-                                                 raw.get('impact'))
+    z = None
+    if actual is not None and forecast is not None:
+        priors = [e.get('surprise') for e in (prior_history or [])
+                  if e.get('indicator') == indicator_id and e.get('released')
+                  and e.get('surprise') is not None
+                  and e.get('release_iso', '') < release_dt.isoformat()]
+        z = rolling_z(priors, actual - forecast)
+    surprise, quality, contribution, norm = score_event(
+        indicator, actual, forecast, previous, raw.get('impact'), z=z)
     released = release_dt.timestamp() <= now_ts + 60
+    context = bool(indicator.get('context'))
+    fired = (not context and norm is not None
+             and indicator['weight'] >= FIRE_MIN_WEIGHT and abs(norm) >= FIRE_Z)
+    size = (round(min(1.0, indicator['weight'] * abs(norm)), 3)
+            if norm is not None else None)
     verdict = 'NEUTRAL'
     if quality is not None:
         oriented = quality * indicator['direction']
@@ -531,6 +670,8 @@ def evaluate_event(raw, indicator_id, unit, now_ts=None):
             verdict = 'BUY'
         elif oriented <= -0.25:
             verdict = 'SELL'
+    if context and released and actual is not None:
+        verdict = 'CONTEXT'
     return {
         'key': f"{indicator_id}|{release_dt.isoformat()}",
         'indicator': indicator_id,
@@ -550,6 +691,11 @@ def evaluate_event(raw, indicator_id, unit, now_ts=None):
         'contribution': contribution,
         'direction': indicator['direction'],
         'weight': indicator['weight'],
+        'z': z,
+        'norm': norm,
+        'fired': fired,
+        'size': size,
+        'context': context,
         'verdict': verdict if released and actual is not None else 'PENDING',
         'released': released,
         'mapped': True,
@@ -623,7 +769,9 @@ def refresh(force=False):
         schedule = _load_ff_snapshot()
     fetch_bls(force=force)
     fetch_fred(force=force)
+    fetch_te(force=force)
     now_ts = time.time()
+    prior_history = load_history()
     records = []
     others = []
     for raw in schedule or []:
@@ -635,7 +783,7 @@ def refresh(force=False):
                                'previous': raw.get('previous'), 'mapped': False})
             continue
         indicator_id, unit = mapped
-        record = evaluate_event(raw, indicator_id, unit, now_ts)
+        record = evaluate_event(raw, indicator_id, unit, now_ts, prior_history)
         if record:
             records.append(record)
     history = merge_history(records)
@@ -654,7 +802,7 @@ def refresh(force=False):
 
 def status_sources():
     states = {}
-    for name in ('ff', 'bls', 'fred'):
+    for name in ('ff', 'bls', 'fred', 'te'):
         stamp, payload = _cache[name]
         state = {'fetched': bool(payload), 'cached_at': stamp or None,
                  'error': _cache['last_error'].get(name)}
@@ -666,6 +814,9 @@ def status_sources():
             state['series'] = len(payload)
         if name == 'fred':
             state['configured'] = bool(os.environ.get('FRED_API_KEY', '').strip())
+        if name == 'te':
+            state['configured'] = bool(
+                os.environ.get('TRADINGECONOMICS_API_KEY', '').strip())
         states[name] = state
     states['history'] = {'count': len(load_history())}
     return states
@@ -675,14 +826,249 @@ def _impact_rank(impact):
     return {'High': 0, 'Medium': 1}.get(impact, 2)
 
 
-def day_signal(date_text, history=None):
+def recompute(history, regime_state=None):
+    """Read-time authoritative metrics per event key.
+
+    Rolling-z quality (falls back to the fixed scale before Z_MIN_OBS
+    observations), regime-adjusted direction/size, and the fire flag.
+    """
+    flip = regime_state == 'inflation'
+    half = 0.5 if regime_state == 'neutral' else 1.0
+    out = {}
+    for index, event in enumerate(history):
+        indicator = BY_ID.get(event.get('indicator'))
+        if indicator is None or not event.get('released'):
+            continue
+        if event.get('surprise') is None or event.get('actual') is None:
+            continue
+        priors = [e.get('surprise') for e in history[:index]
+                  if e.get('indicator') == event['indicator'] and e.get('released')
+                  and e.get('surprise') is not None]
+        z = rolling_z(priors, event['surprise'])
+        _surprise, quality, _base, norm = score_event(
+            indicator, event['actual'], event['forecast'], event['previous'],
+            event.get('impact'), z=z)
+        if quality is None:
+            continue
+        direction = indicator['direction']
+        if flip and indicator['regime_type'] == 'G':
+            direction = -direction
+        contribution = (indicator['weight']
+                        * IMPACT_MULTIPLIER.get(str(event.get('impact') or 'Medium'), 0.3)
+                        * direction * quality * half)
+        norm_value = norm or 0.0
+        out[event['key']] = {
+            'quality': quality,
+            'z': z,
+            'norm': norm_value,
+            'oriented': quality * direction,
+            'direction': direction,
+            'contribution': contribution,
+            'fired': (not indicator.get('context')
+                      and indicator['weight'] >= FIRE_MIN_WEIGHT
+                      and abs(norm_value) >= FIRE_Z),
+            'size': round(min(1.0, indicator['weight'] * abs(norm_value)) * half, 3),
+            'context': bool(indicator.get('context')),
+        }
+    return out
+
+
+def _pearson(xs, ys):
+    count = len(xs)
+    if count < 2:
+        return None
+    mean_x = sum(xs) / count
+    mean_y = sum(ys) / count
+    sxy = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys))
+    sxx = sum((x - mean_x) ** 2 for x in xs)
+    syy = sum((y - mean_y) ** 2 for y in ys)
+    if sxx <= 0 or syy <= 0:
+        return None
+    return sxy / math.sqrt(sxx * syy)
+
+
+def detect_regime(returns, delta_yields, threshold=REGIME_THRESHOLD):
+    """corr(returns, Δyields) over aligned pairs -> (state, corr).
+
+    Returns (None, None) when the overlap is too short to judge — callers
+    must treat that as 'unavailable' (no modifier), never as neutral.
+    """
+    pairs = [(r, d) for r, d in zip(returns, delta_yields)
+             if r is not None and d is not None]
+    if len(pairs) < 40:
+        return None, None
+    xs = [pair[0] for pair in pairs]
+    ys = [pair[1] for pair in pairs]
+    corr = _pearson(xs, ys)
+    if corr is None:
+        return None, None
+    if corr < -threshold:
+        state = 'inflation'
+    elif corr > threshold:
+        state = 'growth'
+    else:
+        state = 'neutral'
+    return state, corr
+
+
+def asset_returns(dataset_key):
+    """Daily returns from a named dataset (last ~65 bars)."""
+    from .data import get_dataset
+    try:
+        bars = get_dataset(dataset_key)
+    except Exception:
+        return [], 'unknown'
+    closes = []
+    for bar in bars:
+        try:
+            closes.append((str(bar['date'])[:10], float(bar['close'])))
+        except (KeyError, TypeError, ValueError):
+            continue
+    closes = closes[-65:]
+    returns = []
+    for (date_a, close_a), (date_b, close_b) in zip(closes, closes[1:]):
+        if close_a and math.isfinite(close_a):
+            returns.append((date_b, close_b / close_a - 1.0))
+    kind = 'live' if dataset_key.endswith('_live') else 'synthetic'
+    return returns, kind
+
+
+def _fred_series(series_id):
+    points = _cache['fred'][1] or {}
+    return points.get(series_id) or []
+
+
+def regime_status(dataset_key=None):
+    """Market regime from FRED DGS10 changes vs dataset returns (60d).
+
+    'unavailable' (no key / no overlap) means no modifier is applied.
+    """
+    now = time.time()
+    dataset_key = dataset_key or os.environ.get('MACRO_REGIME_DATASET', 'btc')
+    cached = _regime_cache.get('value')
+    if (cached is not None and _regime_cache.get('dataset') == dataset_key
+            and now - _regime_cache.get('stamp', 0.0) < REGIME_TTL):
+        return dict(cached)
+    block = {'state': 'unavailable', 'corr': None, 'window': REGIME_WINDOW,
+             'threshold': REGIME_THRESHOLD, 'dataset': dataset_key,
+             'dataset_kind': None, 'source': 'FRED DGS10 + dataset returns',
+             'error': None, 'as_of': datetime.now(timezone.utc).isoformat()}
+    if not os.environ.get('FRED_API_KEY', '').strip():
+        block['error'] = 'FRED_API_KEY not set'
+    else:
+        fetch_fred()
+        error = _cache['last_error'].get('fred')
+        yields = [(str(point[0])[:10], point[1]) for point in _fred_series('DGS10')
+                  if point[1] is not None]
+        returns, kind = asset_returns(dataset_key)
+        block['dataset_kind'] = kind
+        if kind == 'synthetic':
+            block['note'] = 'dataset is synthetic - regime is illustrative'
+        if len(yields) < 41:
+            block['error'] = error or 'DGS10 history unavailable'
+        else:
+            deltas = {}
+            for (date_a, value_a), (date_b, value_b) in zip(yields, yields[1:]):
+                deltas[date_b] = value_b - value_a
+            aligned_r, aligned_d = [], []
+            for date_text, ret in returns:
+                delta = deltas.get(date_text)
+                if delta is not None:
+                    aligned_r.append(ret)
+                    aligned_d.append(delta)
+            state, corr = detect_regime(aligned_r, aligned_d)
+            if state is None:
+                block['error'] = error or 'not enough overlapping DGS10/dataset days'
+            else:
+                block['state'] = state
+                block['corr'] = round(corr, 4)
+                block['error'] = None
+    _regime_cache.update(stamp=now, dataset=dataset_key, value=block)
+    return dict(block)
+
+
+def _composite_block(history, recomputed, asof_date, regime_state):
+    """7-day half-life composite over the last COMPOSITE_WINDOW_DAYS."""
+    try:
+        asof = datetime.fromisoformat(asof_date).date()
+    except (TypeError, ValueError):
+        return None
+    numerator = denominator = 0.0
+    for event in history:
+        if not event.get('released') or event.get('surprise') is None:
+            continue
+        metrics = recomputed.get(event['key'])
+        if metrics is None or metrics['context']:
+            continue
+        try:
+            report = datetime.fromisoformat(str(event.get('report_date'))).date()
+        except (TypeError, ValueError):
+            continue
+        age = (asof - report).days
+        if age < 0 or age > COMPOSITE_WINDOW_DAYS:
+            continue
+        decay = 0.5 ** (age / COMPOSITE_HALF_LIFE)
+        weight = (event.get('weight') or 0.0) * IMPACT_MULTIPLIER.get(
+            str(event.get('impact') or 'Medium'), 0.3)
+        numerator += weight * metrics['oriented'] * decay
+        denominator += weight * decay
+    if denominator <= 0:
+        return {'score': None, 'verdict': None,
+                'half_life_days': COMPOSITE_HALF_LIFE,
+                'window_days': COMPOSITE_WINDOW_DAYS}
+    score = numerator / denominator
+    if regime_state == 'neutral':
+        score *= 0.5
+    score = max(-1.0, min(1.0, score))
+    if score >= COMPOSITE_THRESHOLD:
+        verdict = 'BUY'
+    elif score <= -COMPOSITE_THRESHOLD:
+        verdict = 'SELL'
+    else:
+        verdict = 'NEUTRAL'
+    return {'score': round(score, 4), 'verdict': verdict,
+            'half_life_days': COMPOSITE_HALF_LIFE,
+            'window_days': COMPOSITE_WINDOW_DAYS}
+
+
+def _bundle_block(released, recomputed):
+    """Same-minute release bundles summed (labor reports, CPI pair, ...)."""
+    buckets = {}
+    for event in released:
+        buckets.setdefault(event['release_iso'][:16], []).append(event)
+    bundles = []
+    for minute, members in sorted(buckets.items()):
+        if len(members) < 2:
+            continue
+        total = sum(recomputed.get(event['key'], {}).get('contribution', 0.0)
+                    for event in members)
+        if total >= BUY_THRESHOLD:
+            verdict = 'BUY'
+        elif total <= SELL_THRESHOLD:
+            verdict = 'SELL'
+        else:
+            verdict = 'NEUTRAL'
+        bundles.append({'release_minute': minute, 'count': len(members),
+                        'members': [event['label'] for event in members],
+                        'contribution': round(total, 4), 'verdict': verdict})
+    return bundles
+
+
+def day_signal(date_text, history=None, regime=None):
     history = history if history is not None else load_history()
+    regime_block = regime if isinstance(regime, dict) else regime_status()
+    regime_state = regime_block.get('state')
+    if regime_state not in ('inflation', 'growth', 'neutral'):
+        regime_state = None
+    recomputed = recompute(history, regime_state)
     released = [event for event in history
                 if event.get('report_date') == date_text and event.get('released')
-                and event.get('contribution') is not None]
+                and event['key'] in recomputed]
     if not released:
         return None
-    net = sum(event['contribution'] for event in released)
+    # Context-only rows are displayed but never enter the day net (A4).
+    net = sum(recomputed[event['key']]['contribution'] for event in released
+              if not recomputed[event['key']]['context'])
     if net >= BUY_THRESHOLD:
         verdict = 'BUY'
     elif net <= SELL_THRESHOLD:
@@ -690,17 +1076,34 @@ def day_signal(date_text, history=None):
     else:
         verdict = 'NEUTRAL'
     confidence = min(99, round(100 * abs(net) / (abs(net) + 0.9)))
-    contributors = sorted(
-        ({'label': event['label'], 'indicator': event['indicator'],
-          'contribution': round(event['contribution'], 4),
-          'verdict': event['verdict'], 'actual': event['actual'],
-          'forecast': event['forecast'], 'surprise': event['surprise'],
-          'unit': event['unit'], 'impact': event['impact']}
-         for event in released),
-        key=lambda item: -abs(item['contribution']))
+    contributors = []
+    for event in released:
+        metrics = recomputed[event['key']]
+        if metrics['context']:
+            event_verdict = 'CONTEXT'
+        elif metrics['oriented'] >= 0.25:
+            event_verdict = 'BUY'
+        elif metrics['oriented'] <= -0.25:
+            event_verdict = 'SELL'
+        else:
+            event_verdict = 'NEUTRAL'
+        contributors.append(
+            {'label': event['label'], 'indicator': event['indicator'],
+             'contribution': round(metrics['contribution'], 4),
+             'verdict': event_verdict, 'actual': event['actual'],
+             'forecast': event['forecast'], 'surprise': event['surprise'],
+             'unit': event['unit'], 'impact': event['impact'],
+             'z': round(metrics['z'], 3) if metrics['z'] is not None else None,
+             'fired': metrics['fired'], 'size': metrics['size'],
+             'context': metrics['context']})
+    contributors.sort(key=lambda item: -abs(item['contribution']))
     return {'date': date_text, 'verdict': verdict, 'score': round(net, 4),
             'confidence': confidence, 'released': len(released),
-            'contributors': contributors}
+            'contributors': contributors,
+            'bundles': _bundle_block(released, recomputed),
+            'regime': regime_block,
+            'composite': _composite_block(history, recomputed, date_text,
+                                          regime_state)}
 
 
 def latest_signal():
@@ -717,22 +1120,38 @@ def latest_signal():
 
 def heatmap(days=30):
     history = load_history()
+    regime_block = regime_status()
+    regime_state = regime_block.get('state')
+    if regime_state not in ('inflation', 'growth', 'neutral'):
+        regime_state = None
+    recomputed = recompute(history, regime_state)
     cutoff = (datetime.now(timezone.utc) - timedelta(days=int(days))).date().isoformat()
     cells_by = {}
     dates = set()
     for event in history:
-        if not event.get('released') or event.get('quality') is None:
+        metrics = recomputed.get(event['key'])
+        if metrics is None:
             continue
         if event['report_date'] < cutoff:
             continue
         dates.add(event['report_date'])
-        oriented = event['quality'] * event['direction']
+        oriented = metrics['oriented']
+        if metrics['context']:
+            verdict = 'CONTEXT'
+        elif oriented >= 0.25:
+            verdict = 'BUY'
+        elif oriented <= -0.25:
+            verdict = 'SELL'
+        else:
+            verdict = 'NEUTRAL'
         existing = cells_by.get((event['indicator'], event['report_date']))
         if existing is None or abs(oriented) >= abs(existing['score']):
             cells_by[(event['indicator'], event['report_date'])] = {
                 'score': round(oriented, 4), 'actual': event['actual'],
                 'forecast': event['forecast'], 'surprise': event['surprise'],
-                'unit': event['unit'], 'verdict': event['verdict'],
+                'unit': event['unit'], 'verdict': verdict,
+                'fired': metrics['fired'], 'size': metrics['size'],
+                'z': round(metrics['z'], 3) if metrics['z'] is not None else None,
                 'label': event['label'], 'title': event['title']}
     dates_sorted = sorted(dates)
     cells = [{'indicator': key[0], 'date': key[1], **value}

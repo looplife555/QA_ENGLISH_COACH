@@ -1420,6 +1420,8 @@ HTML_PAGE = """<!doctype html>
   .mc-verdict-sell { background: #4a1515; color: #ff7b72; border: 1px solid #ff7b7255; }
   .mc-verdict-neutral { background: #303030; color: #999; border: 1px solid #555; }
   .mc-bar { width: 160px; height: 8px; background: var(--panel2); border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+  .mc-regime, .mc-composite { font-size: 12px; margin-top: 6px; }
+  .mc-bundles { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
   .mc-bar span { display: block; height: 100%; background: #58a6ff; }
   .trades-wrap { padding: 12px 16px 16px 16px; background: var(--panel2); }
   .trades-wrap .trades-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
@@ -3665,6 +3667,11 @@ async function mcRefreshAll() {
       else if (sources.fred.fetched) bits.push("FRED actuals ok");
       else bits.push("FRED: " + (sources.fred.error || "no data"));
     }
+    if (sources.te) {
+      if (!sources.te.configured) bits.push("TE key not set");
+      else if (sources.te.fetched) bits.push("TE calendar ok");
+      else bits.push("TE: " + (sources.te.error || "no data"));
+    }
     if (cal.errors && cal.errors.ff) bits.push("schedule: " + cal.errors.ff);
     statusEl.textContent = bits.join(" \u00b7 ") + ` \u00b7 ${cal.history_count} events in history`;
     mcRenderCalendar(cal);
@@ -3690,11 +3697,17 @@ async function mcRefreshAll() {
 function mcRenderSignal(sig) {
   const cls = sig.verdict === "BUY" ? "mc-verdict-buy"
     : sig.verdict === "SELL" ? "mc-verdict-sell" : "mc-verdict-neutral";
-  const rows = (sig.contributors || []).slice(0, 8).map(c =>
-    `<tr><td style="text-align:left">${esc(c.label)}</td><td>${esc(c.impact)}</td>` +
+  const rows = (sig.contributors || []).slice(0, 8).map(c => {
+    const zPart = (c.z === null || c.z === undefined) ? ""
+      : ` z ${c.z >= 0 ? "+" : ""}${mcNum(c.z, 2)}` + (c.fired ? " \u25b2" : "");
+    const sizeText = (c.size === null || c.size === undefined) ? "\u2014"
+      : mcNum(c.size) + (zPart ? `<span class="muted">${zPart}</span>` : "");
+    return `<tr><td style="text-align:left">${esc(c.label)}</td><td>${esc(c.impact)}</td>` +
     `<td>${mcNum(c.actual)}</td><td>${mcNum(c.forecast)}</td><td>${mcNum(c.surprise)}</td>` +
     `<td class="${c.contribution >= 0 ? "pnl-pos" : "pnl-neg"}">${c.contribution >= 0 ? "+" : ""}${mcNum(c.contribution, 3)}</td>` +
-    `<td>${esc(c.verdict)}</td></tr>`).join("");
+    `<td>${sizeText}</td>` +
+    `<td>${esc(c.verdict)}</td></tr>`;
+  }).join("");
   $("mcSignalOut").innerHTML =
     `<div class="mc-signal">` +
     `<span class="mc-verdict ${cls}">${esc(sig.verdict)}</span>` +
@@ -3703,10 +3716,45 @@ function mcRenderSignal(sig) {
     `<span>Confidence <b>${sig.confidence}%</b></span>` +
     `<span class="muted">${sig.released} released indicators scored</span>` +
     `<span class="mc-bar"><span style="width:${sig.confidence}%"></span></span></div>` +
+    mcChipsBlock(sig) +
     `<table class="trades-table"><thead><tr><th>Indicator</th><th>Impact</th><th>Actual</th>` +
-    `<th>Forecast</th><th>Previous</th><th>Contribution</th><th>Signal</th></tr></thead>` +
+    `<th>Forecast</th><th>Previous</th><th>Contribution</th><th>Size (z)</th><th>Signal</th></tr></thead>` +
     `<tbody>${rows}</tbody></table>` +
-    `<p class="muted">Contribution = weight \u00d7 impact \u00d7 direction \u00d7 tanh(surprise / scale), summed over the report date. Informational only, not advice.</p>`;
+    `<p class="muted">Contribution = weight \u00d7 impact \u00d7 direction \u00d7 quality (rolling z of the surprise when history allows, fixed scale before), summed over the report date. Informational only, not advice.</p>`;
+}
+
+function mcChipsBlock(sig) {
+  let html = "";
+  const rg = sig.regime;
+  if (rg) {
+    let regimeText;
+    if (rg.state === "unavailable") {
+      regimeText = "Regime: unavailable" + (rg.error ? ` (${rg.error})` : "");
+    } else {
+      const corr = (rg.corr >= 0 ? "+" : "") + mcNum(rg.corr);
+      regimeText = `Regime: ${rg.state} \u00b7 corr ${corr} \u00b7 ${rg.dataset}`
+        + (rg.dataset_kind === "synthetic" ? " (synthetic)" : "")
+        + (rg.state === "neutral" ? " \u00b7 half size" : "");
+    }
+    html += `<div class="mc-regime muted">${esc(regimeText)}</div>`;
+  }
+  const cp = sig.composite;
+  if (cp) {
+    const compText = (cp.score === null || cp.score === undefined)
+      ? `Composite ${cp.half_life_days}d: \u2014`
+      : `Composite ${cp.half_life_days}d: ${cp.score >= 0 ? "+" : ""}${mcNum(cp.score)} (${esc(cp.verdict)} bias)`;
+    html += `<div class="mc-composite muted">${compText}</div>`;
+  }
+  if (sig.bundles && sig.bundles.length) {
+    html += `<div class="mc-bundles">` + sig.bundles.map(b => {
+      const names = (b.members || []).map(esc).join(" + ");
+      const total = (b.contribution >= 0 ? "+" : "") + mcNum(b.contribution);
+      const cls = b.verdict === "BUY" ? "mc-verdict-buy"
+        : b.verdict === "SELL" ? "mc-verdict-sell" : "mc-verdict-neutral";
+      return `<span class="mc-verdict ${cls}" style="font-size:11px">${names} \u00d7${b.count} ${total}</span>`;
+    }).join("") + `</div>`;
+  }
+  return html;
 }
 
 function mcRenderHeat(heat) {

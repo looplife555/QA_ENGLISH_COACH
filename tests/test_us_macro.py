@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
@@ -38,6 +39,7 @@ def schedule_fixture():
         ff_event('Retail Sales m/m', PAST_RETAIL, 'High', '0.4%', '0.1%'),
         ff_event('Core PCE Price Index m/m', PAST_PCE, 'High', '0.2%', '0.2%'),
         ff_event('CPI y/y', PAST_CPI, 'High', '3.1%', '3.0%'),
+        ff_event('Core CPI m/m', PAST_CPI, 'High', '0.3%', '0.3%'),
         ff_event('PPI y/y', PAST_PPI, 'Medium', '4.5%', '4.4%'),
         ff_event('House Price Index m/m', PAST_HPI, 'Low', '0.2%', '0.3%'),
         ff_event('ISM Manufacturing PMI', FUTURE_PMI, 'Medium', '55.0', '55.5'),
@@ -79,8 +81,19 @@ def bls_fixture():
              ((2, 4.2), (1, 4.2), (0, 4.1))]
     jolts = [[_months_back(2026, 9, back), value] for back, value in
              ((2, 7190.0), (1, 7525.0), (0, 7739.0))]
+    # Core CPI index (CUSR0000SA0L1E): Oct m/m = (339.900 / 338.896 - 1) * 100.
+    core = []
+    for back in range(12, -1, -1):
+        key = _months_back(2026, 10, back)
+        value = 330.0 + (12 - back) * 0.75
+        if back == 1:
+            value = 338.896
+        elif back == 0:
+            value = 339.900
+        core.append([key, value])
     return {
         'CUSR0000SA0': cpi,
+        'CUSR0000SA0L1E': core,
         'WPSFD4': ppi,
         'CES0000000001': nfp,
         'CES0500000003': wage,
@@ -217,7 +230,7 @@ class MacroModuleTest(unittest.TestCase):
     def test_heatmap_orientation_and_dates(self):
         um.refresh(force=True)
         heat = um.heatmap(days=3650)
-        self.assertEqual(len(heat['indicators']), 15)
+        self.assertEqual(len(heat['indicators']), 16)
         self.assertTrue(heat['dates'])
         cells = {(c['indicator'], c['date']): c for c in heat['cells']}
         cpi_day = datetime.fromisoformat(PAST_CPI).date().isoformat()
@@ -320,7 +333,7 @@ class MacroEndpointTest(unittest.TestCase):
             self.assertIn('events', body)
             status, body = self._get('/api/macro/heatmap?days=120')
             self.assertEqual(status, 200)
-            self.assertEqual(len(body['indicators']), 15)
+            self.assertEqual(len(body['indicators']), 16)
             status, body = self._get('/api/macro/signal')
             self.assertIn(status, (200, 404))
             if status == 200:
@@ -348,3 +361,201 @@ class MacroEndpointTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class BatchFeaturesTest(unittest.TestCase):
+    """Batch A/B/C1: rolling z, fire flag, regime, composite, bundles, TE."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        os.environ['ASTRO_CACHE_DIR'] = self.tmp.name
+        os.environ['FRED_API_KEY'] = 'test-key'
+        os.environ.pop('US_MACRO_FF_URLS', None)
+        os.environ.pop('TRADINGECONOMICS_API_KEY', None)
+        self.addCleanup(os.environ.pop, 'ASTRO_CACHE_DIR', None)
+        self.addCleanup(os.environ.pop, 'FRED_API_KEY', None)
+        um.reset_state()
+        um.HISTORY_DAYS = 100000
+        patcher = mock.patch.object(um, '_http_json', side_effect=fake_http)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_rolling_z_and_fire(self):
+        raw = {'title': 'ISM Manufacturing PMI', 'date': '2026-10-02T10:00:00-05:00',
+               'impact': 'High', 'forecast': '50.0', 'previous': '49.0'}
+        # 14 tight priors (sd ~0.008) -> a +2.5 print is far outside the band.
+        priors = [0.05 + (i % 3 - 1) * 0.01 for i in range(14)]
+        history = [{'indicator': 'pmi_mfg', 'surprise': value, 'released': True,
+                    'release_iso': f'2025-{(i % 9) + 1:02d}-01T00:00:00+00:00'}
+                   for i, value in enumerate(priors)]
+        z = um.rolling_z(priors, 2.5)
+        self.assertIsNotNone(z)
+        self.assertGreater(z, 50)
+        self.assertIsNone(um.rolling_z([0.1] * 11, 1.0))   # thin history
+        self.assertIsNone(um.rolling_z([0.0] * 20, 1.0))   # zero variance
+        # CPI has a free actual (BLS): evaluate with deep priors -> z path
+        cpi_raw = {'title': 'CPI y/y', 'date': '2026-11-12T08:30:00-05:00',
+                   'impact': 'High', 'forecast': '3.1%', 'previous': '3.0%'}
+        cpi_history = [{'indicator': 'cpi', 'surprise': value, 'released': True,
+                        'release_iso': f'2025-{(i % 9) + 1:02d}-01T00:00:00+00:00'}
+                       for i, value in enumerate(priors)]
+        record = um.evaluate_event(cpi_raw, 'cpi', 'y/y', now_ts=time.time(),
+                                   prior_history=cpi_history)
+        self.assertIsNotNone(record['z'])
+        self.assertTrue(record['fired'])
+        self.assertEqual(record['size'], 1.0)
+        # thin history: falls back to the fixed scale (0.25 pts on CPI)
+        thin = um.evaluate_event(cpi_raw, 'cpi', 'y/y', now_ts=time.time())
+        self.assertIsNone(thin['z'])
+        expected_norm = min(3.0, (324.0 / 315.0 - 1) * 100 - 3.1) / 0.25
+        self.assertAlmostEqual(thin['norm'], expected_norm, places=6)
+        # soft surprise (|0.97| < FIRE_Z) stays below the intraday trigger
+        self.assertFalse(thin['fired'])
+        self.assertAlmostEqual(thin['size'],
+                               min(1.0, 1.5 * abs(expected_norm)), places=6)
+
+    def test_regime_detect_pure(self):
+        n = 60
+        returns = [0.01 if i % 2 == 0 else -0.01 for i in range(n)]
+        state, corr = um.detect_regime(returns, [-v for v in returns])
+        self.assertEqual(state, 'inflation')
+        self.assertLess(corr, -0.9)
+        state, corr = um.detect_regime(returns, list(returns))
+        self.assertEqual(state, 'growth')
+        self.assertGreater(corr, 0.9)
+        mixed = [0.01 if (i // 4) % 2 == 0 else -0.01 for i in range(n)]
+        state, corr = um.detect_regime(returns, mixed)
+        self.assertIn(state, ('neutral', 'growth', 'inflation'))
+        self.assertEqual(um.detect_regime([0.01] * 10, [0.01] * 10), (None, None))
+
+    def test_signal_regime_flip_and_bundles(self):
+        um.refresh(force=True)
+        jobs_date = datetime.fromisoformat(PAST_NFP).date().isoformat()
+        plain = um.day_signal(jobs_date, regime={'state': 'unavailable'})
+        self.assertEqual(plain['verdict'], 'BUY')
+        self.assertGreater(plain['score'], 0)
+        # labor bundle: nfp + unemp + wage share the release minute
+        members = [b['members'] for b in plain['bundles']]
+        self.assertTrue(any(len(names) >= 3 for names in members), members)
+        # inflation regime flips growth-type signs -> same day turns SELL
+        flipped = um.day_signal(jobs_date, regime={'state': 'inflation'})
+        self.assertEqual(flipped['verdict'], 'SELL')
+        self.assertLess(flipped['score'], 0)
+        # neutral halves size but keeps the sign
+        neutral = um.day_signal(jobs_date, regime={'state': 'neutral'})
+        self.assertEqual(neutral['verdict'], 'BUY')
+        self.assertAlmostEqual(neutral['score'], plain['score'] * 0.5, delta=1e-4)
+        # regime block rides along
+        self.assertEqual(plain['regime']['state'], 'unavailable')
+
+    def test_composite_block_present(self):
+        um.refresh(force=True)
+        jobs_date = datetime.fromisoformat(PAST_NFP).date().isoformat()
+        signal = um.day_signal(jobs_date, regime={'state': 'unavailable'})
+        composite = signal['composite']
+        self.assertIsNotNone(composite)
+        self.assertEqual(composite['half_life_days'], 7)
+        self.assertEqual(composite['window_days'], 60)
+        if composite['score'] is not None:
+            self.assertGreaterEqual(composite['score'], -1.0)
+            self.assertLessEqual(composite['score'], 1.0)
+            self.assertIn(composite['verdict'], ('BUY', 'SELL', 'NEUTRAL'))
+
+    def test_context_weights_and_core_cpi(self):
+        self.assertEqual(um.BY_ID['adp']['weight'], 0.2)
+        self.assertTrue(um.BY_ID['adp']['context'])
+        self.assertEqual(um.BY_ID['hpi']['weight'], 0.1)
+        self.assertTrue(um.BY_ID['hpi']['context'])
+        self.assertEqual(um.BY_ID['mba']['weight'], 0.1)
+        self.assertTrue(um.BY_ID['mba']['context'])
+        self.assertFalse(um.BY_ID['nfp'].get('context'))
+        self.assertEqual(um.map_event({'title': 'Core CPI m/m', 'country': 'USD'})[0],
+                         'cpi_core')
+        self.assertEqual(um.map_event({'title': 'Core CPI y/y', 'country': 'USD'})[0],
+                         'cpi_core')
+        result = um.refresh(force=True)
+        core = [e for e in result['events']
+                if e['indicator'] == 'cpi_core' and e['released']]
+        self.assertTrue(core, 'core CPI event missing')
+        event = core[0]
+        self.assertEqual(event['actual_source'], 'bls')
+        self.assertEqual(event['unit'], 'm/m')
+        expected = (339.900 / 338.896 - 1.0) * 100
+        self.assertAlmostEqual(event['actual'], expected, places=6)
+        # headline CPI + core CPI pair bundle on the same minute
+        cpi_date = datetime.fromisoformat(PAST_CPI).date().isoformat()
+        signal = um.day_signal(cpi_date, regime={'state': 'unavailable'})
+        self.assertTrue(any('Core CPI MoM' in b['members'] for b in signal['bundles']))
+
+    def test_te_adapter(self):
+        payload = [
+            {'Event': 'ISM Manufacturing PMI', 'Country': 'United States',
+             'Date': '2026-11-02T10:00:00', 'Actual': '54.1', 'Forecast': '50.0',
+             'Previous': '49.0', 'Importance': 2},
+            {'Event': 'ADP Non-Farm Employment Change', 'Country': 'United States',
+             'Date': '2026-11-06T13:15:00', 'Actual': '180000', 'Forecast': '150000',
+             'Previous': '140000', 'Importance': 2},
+            {'Event': 'German IFO Business Climate', 'Country': 'Germany',
+             'Date': '2026-11-02T09:00:00', 'Actual': '88.0', 'Forecast': '87.0',
+             'Previous': '86.0', 'Importance': 2},
+            {'Event': 'Unknown Stat', 'Country': 'United States',
+             'Date': '2026-11-03T12:00:00', 'Actual': '1', 'Previous': '1'},
+        ]
+
+        def te_http(url, **kwargs):
+            if 'tradingeconomics.com' in url:
+                self.assertIn('c=test-te-key', url)
+                self.assertIn('country=united%20states', url)
+                return payload
+            return fake_http(url, **kwargs)
+
+        os.environ['TRADINGECONOMICS_API_KEY'] = 'test-te-key'
+        try:
+            with mock.patch.object(um, '_http_json', side_effect=te_http):
+                rows = um.fetch_te(force=True)
+        finally:
+            os.environ.pop('TRADINGECONOMICS_API_KEY', None)
+        self.assertIn(('pmi_mfg', 'index', '2026-11-02'), rows)
+        self.assertIn(('adp', 'level', '2026-11-06'), rows)
+        self.assertEqual(rows[('pmi_mfg', 'index', '2026-11-02')]['actual'], 54.1)
+        # attach path: prime the cache and evaluate a past ISM release
+        um._cache['te'] = (time.time(), rows)
+        raw = {'title': 'ISM Manufacturing PMI', 'date': '2026-11-02T10:00:00-05:00',
+               'impact': 'High', 'forecast': '50.0', 'previous': '49.0'}
+        record = um.evaluate_event(raw, 'pmi_mfg', 'index', now_ts=time.time())
+        self.assertEqual(record['actual'], 54.1)
+        self.assertEqual(record['actual_source'], 'te')
+        self.assertEqual(record['verdict'], 'BUY')
+        self.assertTrue(record['fired'])
+        # ADP (context-only) reports CONTEXT and can never flip the day verdict
+        adp_raw = {'title': 'ADP Non-Farm Employment Change',
+                   'date': '2026-11-06T13:15:00-05:00', 'impact': 'High',
+                   'forecast': '150K', 'previous': '140K'}
+        adp_record = um.evaluate_event(adp_raw, 'adp', 'level', now_ts=time.time())
+        self.assertEqual(adp_record['actual'], 180000.0)
+        self.assertEqual(adp_record['verdict'], 'CONTEXT')
+        self.assertTrue(adp_record['context'])
+        um._cache['te'] = (0.0, None)
+        um.reset_state()
+
+    def test_context_event_never_flips_day(self):
+        """Even a huge ADP beat only prints CONTEXT: day verdict unaffected."""
+        um.refresh(force=True)
+        jobs_date = datetime.fromisoformat(PAST_NFP).date().isoformat()
+        baseline = um.day_signal(jobs_date, regime={'state': 'unavailable'})
+        # inject an extreme ADP actual into a copy of history
+        history = [dict(e) for e in um.load_history()]
+        adp_key = f"adp|{datetime.fromisoformat(PAST_NFP).isoformat()}"
+        for event in history:
+            if event['key'] == adp_key:
+                event['actual'] = 500000.0
+                event['surprise'] = 400000.0
+                event['released'] = True
+        recomputed = um.recompute(history, None)
+        self.assertTrue(recomputed[adp_key]['context'])
+        signal = um.day_signal(jobs_date, history=history,
+                               regime={'state': 'unavailable'})
+        # context rows are excluded from the net: verdict must not change
+        self.assertEqual(signal['verdict'], baseline['verdict'])
+        self.assertAlmostEqual(signal['score'], baseline['score'], places=6)

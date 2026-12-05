@@ -7,36 +7,75 @@ not financial advice, and never a fabricated print.
 
 ## What it tracks
 
-The15 indicators from the strategy list, matched to Forex Factory calendar titles
+The16 indicators from the strategy list, matched to Forex Factory calendar titles
 (exact after normalization, so `CPI m/m` never scores as the `CPI y/y` row):
 
-| Indicator | Direction (risk assets) | Weight |
-|---|---|---|
-| GDP Growth QoQ | higher is bullish | 1.2 |
-| Manufacturing PMI | higher is bullish | 0.8 |
-| Services PMI | higher is bullish | 0.7 |
-| Retail Sales MoM | higher is bullish | 0.9 |
-| CPI YoY | hotter is bearish | 1.5 |
-| PPI YoY | hotter is bearish | 0.8 |
-| PCE YoY (incl. core PCE m/m title) | hotter is bearish | 1.2 |
-| Wage Growth (AHE y/y or m/m) | hotter is bearish | 0.8 |
-| Unemployment Rate | higher is bearish | 1.0 |
-| Initial Jobless Claims | higher is bearish | 0.6 |
-| JOLTS Job Openings | higher is bullish | 0.6 |
-| ADP Non-Farm | higher is bullish | 0.9 |
-| Non-Farm Payroll | higher is bullish | 1.5 |
-| House Price Index | higher is bullish | 0.5 |
-| US MBA Mortgage (applications) | higher is bullish | 0.4 |
+| Indicator | Direction (risk assets) | Weight | Notes |
+|---|---|---|---|
+| GDP Growth QoQ | higher is bullish | 1.2 | |
+| Manufacturing PMI | higher is bullish | 0.8 | |
+| Services PMI | higher is bullish | 0.7 | |
+| Retail Sales MoM | higher is bullish | 0.9 | |
+| CPI YoY | hotter is bearish | 1.5 | |
+| Core CPI MoM | hotter is bearish | 1.0 | BLS `CUSR0000SA0L1E`, unrounded MoM from the index |
+| PPI YoY | hotter is bearish | 0.8 | |
+| PCE YoY (incl. core PCE m/m title) | hotter is bearish | 1.2 | |
+| Wage Growth (AHE y/y or m/m) | hotter is bearish | 0.8 | |
+| Unemployment Rate | higher is bearish | 1.0 | |
+| Initial Jobless Claims | higher is bearish | 0.6 | |
+| JOLTS Job Openings | higher is bullish | 0.6 | |
+| ADP Non-Farm | higher is bullish | 0.2 | context-only — never flips a day verdict |
+| Non-Farm Payroll | higher is bullish | 1.5 | |
+| House Price Index | higher is bullish | 0.1 | context-only |
+| US MBA Mortgage (applications) | higher is bullish | 0.1 | context-only |
 
 ## Signal math (per report date)
 
 1. `surprise = actual − forecast` (parsed from `7.44M` / `92K` / `4.1%` style text).
-2. `scale = max(indicator_scale, 0.02 × max(|forecast|, |previous|))`.
-3. `quality = tanh(clip(surprise / scale, −3, 3))` — a surprise in −1…+1.
+2. **Rolling z**: with ≥12 prior surprises of the same indicator (window36),
+   `z = surprise / sd(priors)`; until then fall back to the fixed scale:
+   `scale = max(indicator_scale, 0.02 × max(|forecast|, |previous|))`.
+3. `quality = tanh(clip(norm, −3, 3))` where `norm` is the z (or fallback).
 4. `contribution = weight × impact × direction × quality`, where impact is
    Forex Factory's High/Medium/Low (1.0 / 0.55 / 0.3).
-5. Day verdict: sum of contributions ≥ **+0.35 → BUY**, ≤ **−0.35 → SELL**,
+5. **Fire flag** (intraday trigger, Mode A): an event *fires* when
+   `weight ≥ 0.3` and `|norm| ≥ 1.0`; `size = min(1, weight × |norm|)` is the
+   displayed strength (halved in a neutral regime).
+6. **Context rows** (ADP, HPI, MBA) print their actual and a `CONTEXT` badge but
+   contribute `0` to the day net — a huge ADP beat can never flip a verdict.
+7. Day verdict: sum of contributions ≥ **+0.35 → BUY**, ≤ **−0.35 → SELL**,
    otherwise NEUTRAL. Confidence = `100 × |net| / (|net| + 0.9)`.
+8. **Bundles**: releases sharing the same minute are also summed into a bundle
+   chip (e.g. NFP + unemployment + wage growth, or headline CPI + core CPI).
+
+All quality/z/fire values are recomputed **at read time** from stored
+actual/forecast/history, so weight or regime changes apply retroactively; the
+written record keeps its original values for provenance.
+
+### Market regime filter
+
+`corr(daily asset returns, Δ DGS10)` over the last60 sessions decides the
+regime (FRED `DGS10` + the `MACRO_REGIME_DATASET` series, default `btc`):
+
+| corr band | Regime | Effect |
+|---|---|---|
+| < −0.25 | inflation | growth-type directions flip (strong growth data = hawkish = bearish, weak labor = dovish = bullish); inflation-type signs unchanged |
+| > +0.25 | growth | base direction table as-is |
+| −0.25…+0.25 | neutral | base signs, all contributions ×0.5 |
+| no key / <40 aligned days | unavailable | **no modifier at all** — never guessed |
+
+The dataset series is read from the app's dataset loader; when it is synthetic
+(the default demo series) the chip is labelled *(synthetic)* so the regime is
+never mistaken for a live read.
+
+### Composite (as-of) reading
+
+Alongside the day verdict the signal card shows a 7-day half-life composite over
+the last60 days of released surprises (context rows excluded): each event's
+direction-adjusted quality is weighted by `weight × impact × decay`, decayed by
+`0.5^(age_days / 7)` and averaged — ≥ +0.3 BUY bias, ≤ −0.3 SELL bias. It
+answers "how have surprises been drifting" while the day verdict answers "what
+did today's batch say".
 
 The heatmap shows the direction-adjusted `quality` per indicator per report date
 (green = bullish surprise, red = bearish surprise). Events with no actual yet show
@@ -47,9 +86,10 @@ as pending, contribute nothing, and never appear as scored cells.
 | Layer | Source | Notes |
 |---|---|---|
 | Schedule, impact, consensus, previous | Forex Factory weekly JSON (`nfs.faireconomy.media/ff_calendar_thisweek.json` + `nextweek`) | Public export; refreshed at most every30 minutes (the file itself updates hourly;2 requests /5 minutes is the upstream limit — override with `US_MACRO_FF_URLS` if you host your own mirror) |
-| Actuals: CPI, PPI, unemployment, NFP, wage growth, JOLTS | **BLS public API v1** (keyless, one batched query per6 hours) | Authoritative; current values include normal revisions |
-| Actuals: GDP q/q, retail sales, PCE (headline y/y + core m/m), initial claims, house price index | **FRED** — requires a free `FRED_API_KEY` (https://fred.stlouisfed.org/docs/api/api_key.html) | Without the key these indicators stay *pending* |
-| Actuals: Manufacturing/Services PMI, ADP, MBA mortgage | — no free JSON source | Shown from the schedule; they never score until you add a provider |
+| Actuals: CPI (headline + core), PPI, unemployment, NFP, wage growth, JOLTS | **BLS public API v1** (keyless, one batched query per6 hours) | Authoritative; current values include normal revisions |
+| Actuals: GDP q/q, retail sales, PCE (headline y/y + core m/m), initial claims, house price index, DGS10 (regime) | **FRED** — requires a free `FRED_API_KEY` (https://fred.stlouisfed.org/docs/api/api_key.html) | Without the key these indicators stay *pending* and the regime shows *unavailable* |
+| Actuals: Manufacturing/Services PMI, ADP, MBA mortgage | **Trading Economics calendar** — optional, requires your own `TRADINGECONOMICS_API_KEY` | With the key: mapped actuals attach with source `te`. Without it: these indicators stay pending and the status line says `TE key not set` — never guessed |
+| Regime returns | App dataset (`MACRO_REGIME_DATASET`, default `btc`) | Daily closes of the named dataset; synthetic datasets are labelled as such |
 
 The Forex Factory export **does not contain actual values** (confirmed upstream),
 so actuals always come from the official providers above. Everything is stored
@@ -70,17 +110,23 @@ after the release timestamp — upcoming events can never show a value early.
 
 - Consensus history is not available for free: the heatmap can only score releases
   seen while the app is running (plus anything kept in the local history file).
+  Rolling z needs12+ prior surprises of the same indicator; before that the fixed
+  per-indicator scale is used.
 - Revisions: BLS/FRED return current (possibly revised) values, not the
   first-print vintage.
 - The direction table encodes a *risk-asset* view (hot inflation bearish, weak
   labor bearish). It is a convention, not a law — USD, bonds and gold often
-  disagree with equities on the same print.
+  disagree with equities on the same print. The regime filter flips growth-type
+  signs in inflation regimes for the same reason.
+- Regime and composite are context, not instructions: an *unavailable* regime
+  applies no modifier at all.
 - No backtest of future performance is implied or provided. Signals are
   informational only, not financial advice.
 
 ## API
 
-- `GET /api/macro/status` — provider states and history count.
+- `GET /api/macro/status` — provider states (ff/bls/fred/te/history) and history count.
 - `GET /api/macro/calendar?days_back=7` — mapped events (released + upcoming).
-- `GET /api/macro/signal?date=YYYY-MM-DD` — day aggregate (latest by default).
+- `GET /api/macro/signal?date=YYYY-MM-DD` — day aggregate (latest by default),
+  including `regime`, `composite` and same-minute `bundles`.
 - `GET /api/macro/heatmap?days=30` — indicator × report-date score matrix.
