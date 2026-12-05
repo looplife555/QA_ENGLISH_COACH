@@ -12,6 +12,7 @@ QA_ENGLISH_COACH - AI English coach (SpeakUp) web app.
   desktop build instructions, [order-flow documentation](ORDERFLOW.md) for
   calculations and limitations, [workspace instructions](WORKSPACES.md), and
   [free market-data source details](FREE_MARKET_DATA.md),
-  [footprint chart controls and limitations](FOOTPRINT.md), and the
-  [MarketTrace feature catalog and MCP API notes](MARKETTRACE.md).
+  [footprint chart controls and limitations](FOOTPRINT.md), the
+  [MarketTrace feature catalog and MCP API notes](MARKETTRACE.md), and the
+  [US macro heatmap and report-date signal methodology](US_MACRO.md).
 

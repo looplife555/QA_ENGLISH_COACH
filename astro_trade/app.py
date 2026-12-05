@@ -38,6 +38,7 @@ from .orderflow import (OrderFlowError, MAX_CSV_BYTES, parse_csv, build_snapshot
                         fetch_coinbase_snapshot, validate_coinbase_product)
 from . import workspaces
 from . import markettrace
+from . import us_macro
 from .free_market_data import MarketDataError, fetch_alpha_daily
 
 UPLOAD_DIR = Path(os.environ.get("ASTRO_UPLOAD_DIR", "data/uploads"))
@@ -875,6 +876,49 @@ def api_markettrace_volume_profile(symbol: str = "BTC", days: int = 7):
                              {"symbol": sym, "days": days}, sym)
 
 
+@app.get("/api/macro/status")
+def api_macro_status():
+    """Refresh schedule + actuals (tolerating partial failures) and report sources."""
+    return us_macro.status()
+
+
+@app.get("/api/macro/calendar")
+def api_macro_calendar(days_back: int = 7):
+    """Mapped US macro events from the live schedule, merged with local history."""
+    if not 0 <= days_back <= 30:
+        return JSONResponse({"error": "days_back must be between 0 and 30"},
+                            status_code=400)
+    try:
+        return us_macro.calendar(days_back=days_back)
+    except us_macro.MacroError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=exc.status)
+
+
+@app.get("/api/macro/signal")
+def api_macro_signal(date: str = ""):
+    """BUY/SELL/NEUTRAL surprise aggregate for a report date (latest by default)."""
+    if date:
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
+            return JSONResponse({"error": "date must be YYYY-MM-DD"}, status_code=400)
+        signal = us_macro.day_signal(date)
+    else:
+        signal = us_macro.latest_signal()
+    if signal is None:
+        return JSONResponse({"error": "no released macro events yet",
+                             "history_count": len(us_macro.load_history())},
+                            status_code=404)
+    return signal
+
+
+@app.get("/api/macro/heatmap")
+def api_macro_heatmap(days: int = 30):
+    """Indicator x report-date matrix of direction-adjusted surprise scores."""
+    if not 7 <= days <= 120:
+        return JSONResponse({"error": "days must be between 7 and 120"},
+                            status_code=400)
+    return us_macro.heatmap(days=days)
+
+
 @app.get("/api/workspaces")
 def api_workspaces():
     return {"workspaces": workspaces.list_saved()}
@@ -1367,6 +1411,16 @@ HTML_PAGE = """<!doctype html>
   .badge-strategy { background: #1f6feb22; color: #58a6ff; border: 1px solid #1f6feb55; }
   .badge-sl { background: #f8514922; color: #ff7b72; border: 1px solid #f8514955; }
   .badge-eod { background: #d2992222; color: #e3b341; border: 1px solid #d2992255; }
+  .mc-heat { border-collapse: collapse; font-size: 12px; }
+  .mc-heat th { color: var(--mut); font-weight: 600; font-size: 11px; padding: 4px 6px; text-align: left; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  .mc-heat td { min-width: 32px; height: 26px; border: 1px solid var(--line); text-align: center; font-size: 11px; cursor: default; }
+  .mc-signal { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
+  .mc-verdict { display: inline-block; padding: 4px 14px; border-radius: 12px; font-weight: 700; font-size: 14px; letter-spacing: .04em; }
+  .mc-verdict-buy { background: #0a3d2e; color: #00e676; border: 1px solid #00e67655; }
+  .mc-verdict-sell { background: #4a1515; color: #ff7b72; border: 1px solid #ff7b7255; }
+  .mc-verdict-neutral { background: #303030; color: #999; border: 1px solid #555; }
+  .mc-bar { width: 160px; height: 8px; background: var(--panel2); border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+  .mc-bar span { display: block; height: 100%; background: #58a6ff; }
   .trades-wrap { padding: 12px 16px 16px 16px; background: var(--panel2); }
   .trades-wrap .trades-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
   .trades-wrap .trades-head h3 { margin: 0; font-size: 13px; font-weight: 600; color: var(--fg); }
@@ -1474,6 +1528,7 @@ HTML_PAGE = """<!doctype html>
   <div class="tab" id="tabOrderflow">Order Flow</div>
   <div class="tab" id="tabLive">⚡ Live Feed</div>
   <div class="tab" id="tabMarketTrace">MarketTrace</div>
+  <div class="tab" id="tabMacro">US Macro</div>
 </div>
 
 <main>
@@ -1816,6 +1871,27 @@ HTML_PAGE = """<!doctype html>
     <div class="panel"><h2>Executed liquidations <span class="muted">· get_liquidations_recent · window up to 24 h · Binance, Bybit, OKX only · USD values are source estimates</span></h2><div id="mtLiqOut" class="table-wrap muted">Not loaded.</div></div>
     <div class="panel"><h2>Volume profile <span class="muted">· get_volume_profile · POC and 70% value area per UTC day from the four-venue tape</span></h2><div id="mtProfileOut" class="table-wrap muted">Not loaded.</div></div>
   </div><!-- /view-markettrace -->
+  <div id="view-macro" style="display:none">
+    <div class="panel">
+      <h2>US Macro <span class="muted">· report-date surprise heatmap over the US economic calendar · informational, not advice</span></h2>
+      <div class="controls">
+        <label class="ctl">Heatmap range
+          <select id="mcRange">
+            <option value="14">14 days</option>
+            <option value="30" selected>30 days</option>
+            <option value="60">60 days</option>
+            <option value="90">90 days</option>
+          </select>
+        </label>
+        <button id="mcRefresh">Refresh</button>
+        <span id="mcStatus" class="muted">Loading US macro calendar…</span>
+      </div>
+      <p class="muted">Schedule and consensus: Forex Factory weekly JSON export. Released actuals: BLS public API (keyless) plus FRED when FRED_API_KEY is set; indicators with no free actuals source stay pending and never score. The signal aggregates actual-vs-forecast surprises per report date for risk assets — it is a surprise reading, not financial advice. Coverage and limits: US_MACRO.md.</p>
+    </div>
+    <div class="panel"><h2>Latest report-date signal</h2><div id="mcSignalOut" class="muted">Not loaded.</div></div>
+    <div class="panel"><h2>Surprise heatmap <span class="muted">· green = bullish surprise, red = bearish surprise, direction-adjusted · hover a cell for actual vs forecast</span></h2><div id="mcHeatOut" class="table-wrap muted">Not loaded.</div></div>
+    <div class="panel"><h2>Upcoming &amp; recent releases</h2><div id="mcCalOut" class="table-wrap muted">Not loaded.</div></div>
+  </div><!-- /view-macro -->
 </main>
 </div><!-- /container -->
 
@@ -1827,8 +1903,8 @@ let selected = "combined";
 const $ = id => document.getElementById(id);
 
 function switchTab(which) {
-  const tabs = { backtest: "tabBacktest", live: "tabLive", charts: "tabCharts", orderflow: "tabOrderflow", markettrace: "tabMarketTrace" };
-  const views = { backtest: "view-backtest", live: "view-live", charts: "view-charts", orderflow: "view-orderflow", markettrace: "view-markettrace" };
+  const tabs = { backtest: "tabBacktest", live: "tabLive", charts: "tabCharts", orderflow: "tabOrderflow", markettrace: "tabMarketTrace", macro: "tabMacro" };
+  const views = { backtest: "view-backtest", live: "view-live", charts: "view-charts", orderflow: "view-orderflow", markettrace: "view-markettrace", macro: "view-macro" };
   document.querySelectorAll(".tab").forEach(t => t.classList.remove("active"));
   $(tabs[which]).classList.add("active");
   Object.values(views).forEach(v => $(v).style.display = "none");
@@ -1854,6 +1930,7 @@ function switchTab(which) {
     if (EQUITY_DATA) drawEquityChart();
   }
   if (which === "markettrace") initMarketTrace();
+  if (which === "macro") initMacro();
 }
 
 let _chartsLoaded = false;
@@ -1894,6 +1971,7 @@ async function init() {
   $("tabCharts").addEventListener("click", () => switchTab("charts"));
   $("tabOrderflow").addEventListener("click", () => switchTab("orderflow"));
   $("tabMarketTrace").addEventListener("click", () => switchTab("markettrace"));
+  $("tabMacro").addEventListener("click", () => switchTab("macro"));
   $("ofLoad").addEventListener("click", () => loadOrderflow(false));
   $("ofUpload").addEventListener("click", () => loadOrderflow(true));
   initFootprint();
@@ -3549,9 +3627,159 @@ function initMarketTrace() {
   mtStatus();
 }
 
+// US macro calendar: report-date surprise heatmap and signal.
+let _macroStarted = false;
+let _macroLoading = false;
+
+function mcColor(score) {
+  if (score === null || score === undefined) return "transparent";
+  const alpha = Math.min(0.85, 0.12 + Math.abs(score) * 0.75);
+  return score >= 0
+    ? `rgba(0, 230, 118, ${alpha.toFixed(2)})`
+    : `rgba(248, 81, 73, ${alpha.toFixed(2)})`;
+}
+
+function mcNum(value, digits) {
+  if (value === null || value === undefined) return "\u2014";
+  if (Math.abs(value) >= 1000) return Math.round(value).toLocaleString();
+  return Number(value).toFixed(digits === undefined ? 2 : digits);
+}
+
+async function mcRefreshAll() {
+  if (_macroLoading) return;
+  _macroLoading = true;
+  const statusEl = $("mcStatus");
+  statusEl.textContent = "Refreshing calendar and actuals\u2026";
+  try {
+    const calR = await fetch("/api/macro/calendar?days_back=7");
+    const cal = await calR.json();
+    if (!calR.ok || cal.error) throw new Error(cal.error || `HTTP ${calR.status}`);
+    const sources = cal.sources || {};
+    const bits = [];
+    if (sources.ff && sources.ff.fetched) bits.push("schedule ok");
+    else if (sources.ff && sources.ff.error) bits.push("schedule: " + sources.ff.error);
+    if (sources.bls && sources.bls.fetched) bits.push("BLS actuals ok");
+    else if (sources.bls && sources.bls.error) bits.push("BLS: " + sources.bls.error);
+    if (sources.fred) {
+      if (!sources.fred.configured) bits.push("FRED_API_KEY not set");
+      else if (sources.fred.fetched) bits.push("FRED actuals ok");
+      else bits.push("FRED: " + (sources.fred.error || "no data"));
+    }
+    if (cal.errors && cal.errors.ff) bits.push("schedule: " + cal.errors.ff);
+    statusEl.textContent = bits.join(" \u00b7 ") + ` \u00b7 ${cal.history_count} events in history`;
+    mcRenderCalendar(cal);
+    const heatR = await fetch("/api/macro/heatmap?days=" + encodeURIComponent($("mcRange").value));
+    const heat = await heatR.json();
+    if (heatR.ok && !heat.error) mcRenderHeat(heat);
+    else $("mcHeatOut").innerHTML = `<span class="err">${esc(heat.error || "heatmap unavailable")}</span>`;
+    try {
+      const sigR = await fetch("/api/macro/signal");
+      const sig = await sigR.json();
+      if (sigR.ok && !sig.error) mcRenderSignal(sig);
+      else $("mcSignalOut").innerHTML = `<span class="muted">${esc(sig.error || "no released events yet")}</span>`;
+    } catch (e) {
+      $("mcSignalOut").innerHTML = `<span class="err">${esc(e.message)}</span>`;
+    }
+  } catch (e) {
+    statusEl.innerHTML = `<span class="err">${esc(e.message)}</span>`;
+  } finally {
+    _macroLoading = false;
+  }
+}
+
+function mcRenderSignal(sig) {
+  const cls = sig.verdict === "BUY" ? "mc-verdict-buy"
+    : sig.verdict === "SELL" ? "mc-verdict-sell" : "mc-verdict-neutral";
+  const rows = (sig.contributors || []).slice(0, 8).map(c =>
+    `<tr><td style="text-align:left">${esc(c.label)}</td><td>${esc(c.impact)}</td>` +
+    `<td>${mcNum(c.actual)}</td><td>${mcNum(c.forecast)}</td><td>${mcNum(c.surprise)}</td>` +
+    `<td class="${c.contribution >= 0 ? "pnl-pos" : "pnl-neg"}">${c.contribution >= 0 ? "+" : ""}${mcNum(c.contribution, 3)}</td>` +
+    `<td>${esc(c.verdict)}</td></tr>`).join("");
+  $("mcSignalOut").innerHTML =
+    `<div class="mc-signal">` +
+    `<span class="mc-verdict ${cls}">${esc(sig.verdict)}</span>` +
+    `<span>Report date <b>${esc(sig.date)}</b></span>` +
+    `<span>Surprise score <b>${sig.score >= 0 ? "+" : ""}${mcNum(sig.score, 3)}</b></span>` +
+    `<span>Confidence <b>${sig.confidence}%</b></span>` +
+    `<span class="muted">${sig.released} released indicators scored</span>` +
+    `<span class="mc-bar"><span style="width:${sig.confidence}%"></span></span></div>` +
+    `<table class="trades-table"><thead><tr><th>Indicator</th><th>Impact</th><th>Actual</th>` +
+    `<th>Forecast</th><th>Previous</th><th>Contribution</th><th>Signal</th></tr></thead>` +
+    `<tbody>${rows}</tbody></table>` +
+    `<p class="muted">Contribution = weight \u00d7 impact \u00d7 direction \u00d7 tanh(surprise / scale), summed over the report date. Informational only, not advice.</p>`;
+}
+
+function mcRenderHeat(heat) {
+  const dates = heat.dates || [];
+  const inds = heat.indicators || [];
+  if (!dates.length || !inds.length) {
+    $("mcHeatOut").innerHTML = `<span class="muted">No released actuals in this window yet — cells appear as reports come out.</span>`;
+    return;
+  }
+  const byKey = {};
+  (heat.cells || []).forEach(c => { byKey[c.indicator + "|" + c.date] = c; });
+  const head = `<tr><th style="text-align:left">Indicator</th>` +
+    dates.map(d => `<th title="${esc(d)}">${esc(d.slice(5))}</th>`).join("") + `</tr>`;
+  const body = inds.map(ind => {
+    const tds = dates.map(d => {
+      const cell = byKey[ind.id + "|" + d];
+      if (!cell) return `<td title="${esc(ind.label + " \u00b7 " + d + " \u2014 no released actual")}"></td>`;
+      const tip = `${ind.label} \u00b7 ${d}\n${cell.title || ""}\nactual ${mcNum(cell.actual)} \u00b7 forecast ${mcNum(cell.forecast)} \u00b7 surprise ${mcNum(cell.surprise)}\n${cell.verdict}`;
+      const text = cell.score === null || cell.score === undefined ? ""
+        : (cell.score >= 0 ? "+" : "") + cell.score.toFixed(2);
+      return `<td style="background:${mcColor(cell.score)}" title="${esc(tip)}">${text}</td>`;
+    }).join("");
+    return `<tr><th title="${esc(ind.category)}">${esc(ind.label)}</th>${tds}</tr>`;
+  }).join("");
+  $("mcHeatOut").innerHTML = `<div style="overflow-x:auto"><table class="mc-heat">${head}${body}</table></div>` +
+    `<p class="muted">${dates.length} report dates \u00b7 direction-adjusted surprise score in [-1, 1] \u00b7 the heatmap builds from releases stored locally (US_MACRO.md).</p>`;
+}
+
+function mcRenderCalendar(cal) {
+  const events = cal.events || [];
+  const upcoming = events.filter(e => !e.released);
+  const recent = events.filter(e => e.released).slice().reverse();
+  const row = e => {
+    const time = (e.release_iso || "").replace("T", " ").slice(0, 16);
+    const actual = (e.actual === null || e.actual === undefined)
+      ? (e.released ? "pending" : "\u2014") : mcNum(e.actual);
+    const cls = e.verdict === "BUY" ? "pnl-pos" : e.verdict === "SELL" ? "pnl-neg" : "";
+    const surprise = (e.surprise === null || e.surprise === undefined) ? "\u2014"
+      : (e.surprise >= 0 ? "+" : "") + mcNum(e.surprise);
+    return `<tr><td style="text-align:left">${esc(time)}</td>` +
+      `<td style="text-align:left">${esc(e.label)}</td><td>${esc(e.impact)}</td>` +
+      `<td>${esc(actual)}</td><td>${mcNum(e.forecast)}</td><td>${mcNum(e.previous)}</td>` +
+      `<td>${surprise}</td><td class="${cls}">${esc(e.verdict)}</td>` +
+      `<td>${esc(e.actual_source || (e.mapped === false ? "schedule only" : "\u2014"))}</td></tr>`;
+  };
+  const table = rows => `<table class="trades-table"><thead><tr><th>Release</th><th>Indicator</th><th>Impact</th>` +
+    `<th>Actual</th><th>Forecast</th><th>Previous</th><th>Surprise</th><th>Signal</th><th>Actual source</th></tr></thead><tbody>` +
+    rows.map(row).join("") + `</tbody></table>`;
+  const others = (cal.other_us_events || []).length;
+  $("mcCalOut").innerHTML =
+    `<h3 style="margin:4px 0">Released (window)</h3>` +
+    (recent.length ? table(recent) : `<p class="muted">No released mapped events in the window.</p>`) +
+    `<h3 style="margin:14px 0 4px">Upcoming</h3>` +
+    (upcoming.length ? table(upcoming) : `<p class="muted">No upcoming mapped events in the window.</p>`) +
+    (others ? `<p class="muted">${others} other US events on the schedule (outside the strategy list) are omitted.</p>` : "");
+}
+
+function initMacro() {
+  if (_macroStarted) return;
+  _macroStarted = true;
+  $("mcRefresh").addEventListener("click", mcRefreshAll);
+  $("mcRange").addEventListener("change", () => {
+    fetch("/api/macro/heatmap?days=" + encodeURIComponent($("mcRange").value))
+      .then(r => r.json())
+      .then(heat => { if (heat && !heat.error) mcRenderHeat(heat); })
+      .catch(e => { $("mcHeatOut").innerHTML = `<span class="err">${esc(e.message)}</span>`; });
+  });
+  mcRefreshAll();
+}
+
 // Saved workspace layouts. Snapshots / CSV files are intentionally not saved.
-const WS_TABS = {backtest:'tabBacktest', charts:'tabCharts', orderflow:'tabOrderflow', live:'tabLive', markettrace:'tabMarketTrace'};
-const WS_CONTROLS = ['ofSource','ofSymbol','ofStep','ofInterval','ofMin','ofMax','ofSide','ofStart','ofEnd','ofRatio','ofStack','ofMarker','ofSessionHour','ofTpoMinutes','ofBarType','ofThreshold','fpMode','fpUnit','fpBars','fpPoc','fpImbalance','fpVolumePane','fpDeltaPane','fpCvdPane','wsLink','mtSymbol'];
+const WS_TABS = {backtest:'tabBacktest', charts:'tabCharts', orderflow:'tabOrderflow', live:'tabLive', markettrace:'tabMarketTrace', macro:'tabMacro'};
+const WS_CONTROLS = ['ofSource','ofSymbol','ofStep','ofInterval','ofMin','ofMax','ofSide','ofStart','ofEnd','ofRatio','ofStack','ofMarker','ofSessionHour','ofTpoMinutes','ofBarType','ofThreshold','fpMode','fpUnit','fpBars','fpPoc','fpImbalance','fpVolumePane','fpDeltaPane','fpCvdPane','wsLink','mtSymbol','mcRange'];
 const wsHashId = new URLSearchParams(location.hash.slice(1)).get('workspace');
 let workspaceId = /^[a-z0-9-]{1,64}$/.test(wsHashId || '') ? wsHashId : 'main';
 let workspaceReady = false;

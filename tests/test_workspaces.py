@@ -20,7 +20,7 @@ class WorkspaceTests(unittest.TestCase):
         self.patcher = patch.object(workspaces, 'WORKSPACE_DIR', Path(self.temp.name))
         self.patcher.start()
         self.value = {'name':'Scalping', 'group':'Crypto', 'tab':'orderflow',
-                      'tab_order':['orderflow','charts','backtest','live','markettrace'],
+                      'tab_order':['orderflow','charts','backtest','live','markettrace','macro'],
                       'controls':{'ofSymbol':'ETHUSDT','ofStep':'0.1','ofRatio':'3',
                                   'ofSessionHour':'18','ofTpoMinutes':'30','wsLink':'true'}}
 
@@ -44,11 +44,22 @@ class WorkspaceTests(unittest.TestCase):
         old = {**self.value, 'tab_order': ['orderflow', 'charts', 'backtest', 'live']}
         saved = api_workspace_put('ws-old', old)
         self.assertEqual(saved['tab_order'],
-                         ['orderflow', 'charts', 'backtest', 'live', 'markettrace'])
+                         ['orderflow', 'charts', 'backtest', 'live', 'markettrace', 'macro'])
         self.assertEqual(api_workspace_get('ws-old')['tab_order'], saved['tab_order'])
         # A four-tab order that is not the pre-MarketTrace layout stays invalid.
         bad = {**self.value, 'tab_order': ['orderflow', 'charts', 'backtest', 'markettrace']}
         self.assertEqual(api_workspace_put('ws-bad', bad).status_code, 400)
+
+    def test_pre_macro_workspace_order_migrates(self):
+        old = {**self.value,
+               'tab_order': ['orderflow', 'charts', 'backtest', 'live', 'markettrace']}
+        saved = api_workspace_put('ws-five', old)
+        self.assertEqual(saved['tab_order'],
+                         ['orderflow', 'charts', 'backtest', 'live', 'markettrace', 'macro'])
+        # Five tabs that are not the saved layout stay invalid.
+        bad = {**self.value, 'tab_order': ['orderflow', 'charts', 'backtest',
+                                           'markettrace', 'macro']}
+        self.assertEqual(api_workspace_put('ws-bad5', bad).status_code, 400)
 
     def test_workspace_link_javascript(self):
         node = shutil.which('node')

@@ -8,13 +8,13 @@ import tempfile
 from pathlib import Path
 
 WORKSPACE_DIR = Path(os.environ.get('ASTRO_WORKSPACE_DIR', 'data/workspaces'))
-TABS = ('backtest', 'charts', 'orderflow', 'live', 'markettrace')
+TABS = ('backtest', 'charts', 'orderflow', 'live', 'markettrace', 'macro')
 CONTROL_IDS = frozenset(('ofSource', 'ofSymbol', 'ofStep', 'ofInterval', 'ofMin', 'ofMax', 'ofSide',
                          'ofStart', 'ofEnd', 'ofRatio', 'ofStack', 'ofMarker',
                          'ofSessionHour', 'ofTpoMinutes', 'ofBarType', 'ofThreshold',
                          'fpMode', 'fpUnit', 'fpBars', 'fpPoc', 'fpImbalance',
                          'fpVolumePane', 'fpDeltaPane', 'fpCvdPane', 'wsLink',
-                         'mtSymbol'))
+                         'mtSymbol', 'mcRange'))
 
 
 def validate_id(workspace_id):
@@ -38,10 +38,13 @@ def validate_workspace(data):
     order = data.get('tab_order', list(TABS))
     if not isinstance(order, list) or any(not isinstance(item, str) for item in order):
         raise ValueError('Invalid tab order')
-    # Workspaces saved before the MarketTrace tab existed have four tabs;
-    # append the new tab so old files keep loading unchanged.
-    if len(order) == len(TABS) - 1 and set(order) == set(TABS) - {'markettrace'}:
-        order = list(order) + ['markettrace']
+    # Workspaces saved before later tabs existed have fewer tabs; append the
+    # missing tabs in canonical order so old files keep loading unchanged.
+    missing = [tab for tab in TABS if tab not in set(order)]
+    if (missing and set(order) <= set(TABS)
+            and len(order) + len(missing) == len(TABS)
+            and missing == list(TABS)[len(TABS) - len(missing):]):
+        order = list(order) + missing
     if len(order) != len(TABS) or set(order) != set(TABS):
         raise ValueError('Invalid tab order')
     controls = data.get('controls', {})

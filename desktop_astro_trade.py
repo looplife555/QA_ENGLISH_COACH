@@ -156,6 +156,7 @@ def run_smoke_checks(server):
     import astro_trade.orderflow
     import astro_trade.profiles
     import astro_trade.strategies
+    import astro_trade.us_macro
     import astro_trade.workspaces
 
     client = build_opener(HTTPCookieProcessor(CookieJar()))
