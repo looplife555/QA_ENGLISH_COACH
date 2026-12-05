@@ -45,6 +45,18 @@ REGIME_THRESHOLD = 0.25
 REGIME_TTL = 3600.0
 TE_TTL = 1800.0
 TE_URL = 'https://api.tradingeconomics.com/calendar'
+TE_CHUNK_DAYS = 85
+TE_BACKFILL_DAYS_DEFAULT = 365
+MIN_CLUSTER_WEIGHT = 0.7
+CONFLICT_MAX = 0.40
+FOMC_PAT = r'fed interest rate decision|fomc (?:meeting|statement|press)'
+CPI_REGIME_HI_DEFAULT = 3.0
+PLAN_CONFIRM_MIN = 15
+PLAN_ATR_MULT = 1.5
+PLAN_RISK_PCT = 0.01
+PLAN_MAX_LEV = 3.0
+INTRADAY_LOOKBACK_DAYS = 10
+PLAN_TF = '15m'
 
 # alias (normalized title, unit) -> indicator id. Matching is exact after
 # normalization so "CPI m/m" never silently scores as the CPI y/y row.
@@ -155,7 +167,9 @@ BY_ID['hpi']['weight'] = 0.1
 BY_ID['mba']['weight'] = 0.1
 
 _cache = {'ff': (0.0, None), 'bls': (0.0, None), 'fred': (0.0, None),
-          'te': (0.0, None), 'history': None, 'last_error': {}}
+          'te': (0.0, None), 'history': None, 'last_error': {},
+          'fomc': None, 'te_backfill': None, 'te_backfill_count': 0,
+          'intraday': (0.0, None)}
 _regime_cache = {'stamp': 0.0, 'dataset': None, 'value': None}
 
 
@@ -178,6 +192,10 @@ def reset_state():
     _cache['te'] = (0.0, None)
     _cache['history'] = None
     _cache['last_error'] = {}
+    _cache['fomc'] = None
+    _cache['te_backfill'] = None
+    _cache['te_backfill_count'] = 0
+    _cache['intraday'] = (0.0, None)
     _regime_cache.update(stamp=0.0, dataset=None, value=None)
 
 
@@ -403,9 +421,9 @@ def fetch_te(force=False):
     stamp, cached = _cache['te']
     if not key:
         _cache['last_error']['te'] = 'TRADINGECONOMICS_API_KEY not set'
-        return cached[1] if cached else {}
+        return cached if cached else {}
     if not force and cached is not None and now - stamp < TE_TTL:
-        return cached[1]
+        return cached
     today = datetime.now(timezone.utc).date()
     url = (f'{TE_URL}?c={key}&d1={(today - timedelta(days=7)).isoformat()}'
            f'&d2={(today + timedelta(days=14)).isoformat()}&country=united%20states')
@@ -413,16 +431,25 @@ def fetch_te(force=False):
         payload = _http_json(url)
     except (MacroError, HTTPError, URLError, OSError, ValueError) as exc:
         _cache['last_error']['te'] = str(exc)
-        return cached[1] if cached else {}
+        return cached if cached else {}
+    try:
+        rows = _te_ingest(payload, {})
+    except MacroError as exc:
+        _cache['last_error']['te'] = str(exc)
+        return cached if cached else {}
+    _cache['te'] = (now, rows)
+    _cache['last_error'].pop('te', None)
+    return rows
+
+
+def _te_ingest(payload, rows):
+    """Parse TE calendar rows into {(indicator, unit, utc_date): row}. Raises on junk."""
     if isinstance(payload, dict):
         message = (payload.get('Message') or payload.get('Error')
                    or payload.get('error') or json.dumps(payload)[:160])
-        _cache['last_error']['te'] = f'Trading Economics: {message}'
-        return cached[1] if cached else {}
+        raise MacroError(f'Trading Economics: {message}', 502)
     if not isinstance(payload, list):
-        _cache['last_error']['te'] = 'unexpected Trading Economics payload'
-        return cached[1] if cached else {}
-    rows = {}
+        raise MacroError('unexpected Trading Economics payload', 502)
     for row in payload:
         if not isinstance(row, dict):
             continue
@@ -442,10 +469,87 @@ def fetch_te(force=False):
         rows[(mapped[0], mapped[1], utc_day)] = {
             'actual': actual,
             'forecast': parse_number(row.get('Forecast')),
-            'previous': parse_number(row.get('Previous'))}
-    _cache['te'] = (now, rows)
-    _cache['last_error'].pop('te', None)
+            'previous': parse_number(row.get('Previous')),
+            'forecast_text': row.get('Forecast'),
+            'previous_text': row.get('Previous'),
+            'title': title,
+            'date': str(date_text),
+            'importance': row.get('Importance')}
     return rows
+
+
+def backfill_te(force=False):
+    """Pull past TE actual+consensus rows (chunked) to warm-start rolling z.
+
+    Runs once per process; rows merge into the TE attach cache. Insertion into
+    history is guarded separately by _backfill_records (coverage dedupe).
+    """
+    key = os.environ.get('TRADINGECONOMICS_API_KEY', '').strip()
+    if not key:
+        return {}
+    cached = _cache.get('te_backfill')
+    if cached is not None and not force:
+        return cached
+    days = int(os.environ.get('US_MACRO_TE_BACKFILL_DAYS',
+                              str(TE_BACKFILL_DAYS_DEFAULT)))
+    today = datetime.now(timezone.utc).date()
+    start = today - timedelta(days=max(days, TE_CHUNK_DAYS))
+    rows = {}
+    errors = []
+    chunk_start = start
+    while chunk_start < today:
+        chunk_end = min(chunk_start + timedelta(days=TE_CHUNK_DAYS), today)
+        url = (f'{TE_URL}?c={key}&d1={chunk_start.isoformat()}'
+               f'&d2={chunk_end.isoformat()}&country=united%20states')
+        try:
+            payload = _http_json(url)
+            _te_ingest(payload, rows)
+        except (MacroError, HTTPError, URLError, OSError, ValueError) as exc:
+            errors.append(str(exc))
+        chunk_start = chunk_end
+    # keep the recent window rows too (upcoming-event actuals land there)
+    stamp, window = _cache['te']
+    if window:
+        rows.update(window)
+    _cache['te'] = (time.time(), rows)
+    _cache['te_backfill'] = rows
+    if errors:
+        _cache['last_error']['te_backfill'] = errors[0][:200]
+    else:
+        _cache['last_error'].pop('te_backfill', None)
+    return rows
+
+
+def _backfill_records(rows, schedule, now_ts, prior_history):
+    """Turn backfilled TE rows into history records, skipping covered releases."""
+    covered = {(event.get('indicator'), event.get('report_date'))
+               for event in (prior_history or [])}
+    for raw in schedule or []:
+        mapped = map_event(raw)
+        if mapped:
+            covered.add((mapped[0], str(raw.get('date') or '')[:10]))
+    out = []
+    importance_map = {3: 'High', 2: 'Medium', 1: 'Low'}
+    for (indicator_id, unit, day), row in sorted(rows.items(),
+                                                 key=lambda item: item[0][2]):
+        if (indicator_id, day) in covered:
+            continue
+        if not row.get('title') or not row.get('date'):
+            continue
+        raw = {'title': row['title'], 'date': row['date'],
+               'impact': importance_map.get(int(row.get('importance') or 2),
+                                            'Medium'),
+               'forecast': row.get('forecast_text') if row.get('forecast_text')
+               is not None else row.get('forecast'),
+               'previous': row.get('previous_text') if row.get('previous_text')
+               is not None else row.get('previous')}
+        record = evaluate_event(raw, indicator_id, unit, now_ts, prior_history)
+        if not record or not record.get('released') or record.get('actual') is None:
+            continue
+        record['backfilled'] = True
+        covered.add((indicator_id, day))
+        out.append(record)
+    return out
 
 
 def fetch_bls(force=False):
@@ -772,6 +876,20 @@ def refresh(force=False):
     fetch_te(force=force)
     now_ts = time.time()
     prior_history = load_history()
+    fomc_dates = set()
+    for raw in schedule or []:
+        if re.search(FOMC_PAT, str(raw.get('title') or '').lower()):
+            day = str(raw.get('date') or '')[:10]
+            if len(day) == 10 and day[4] == '-':
+                fomc_dates.add(day)
+    _cache['fomc'] = sorted(fomc_dates)
+    backfilled = []
+    if os.environ.get('TRADINGECONOMICS_API_KEY', '').strip():
+        backfill_rows = backfill_te()
+        if backfill_rows:
+            backfilled = _backfill_records(backfill_rows, schedule,
+                                           now_ts, prior_history)
+            _cache['te_backfill_count'] = len(backfilled)
     records = []
     others = []
     for raw in schedule or []:
@@ -786,9 +904,11 @@ def refresh(force=False):
         record = evaluate_event(raw, indicator_id, unit, now_ts, prior_history)
         if record:
             records.append(record)
-    history = merge_history(records)
+    history = merge_history(records + backfilled)
     result = {
         'events': records,
+        'backfilled': backfilled,
+        'fomc_days': sorted(fomc_dates),
         'other_us_events': others,
         'history_count': len(history),
         'sources': status_sources(),
@@ -817,6 +937,8 @@ def status_sources():
         if name == 'te':
             state['configured'] = bool(
                 os.environ.get('TRADINGECONOMICS_API_KEY', '').strip())
+            if _cache.get('te_backfill_count'):
+                state['backfill'] = _cache['te_backfill_count']
         states[name] = state
     states['history'] = {'count': len(load_history())}
     return states
@@ -824,6 +946,16 @@ def status_sources():
 
 def _impact_rank(impact):
     return {'High': 0, 'Medium': 1}.get(impact, 2)
+
+
+def _conflict_ratio(contributions):
+    """min(positive, negative) / total — high means the day's releases disagree."""
+    positive = sum(value for value in contributions if value > 0)
+    negative = -sum(value for value in contributions if value < 0)
+    total = positive + negative
+    if total <= 0:
+        return 0.0
+    return min(positive, negative) / total
 
 
 def recompute(history, regime_state=None):
@@ -982,7 +1114,31 @@ def regime_status(dataset_key=None):
             else:
                 block['state'] = state
                 block['corr'] = round(corr, 4)
+                block['source'] = 'corr'
                 block['error'] = None
+    if block['state'] == 'unavailable':
+        # Honest fallback: last released CPI YoY vs MACRO_CPI_REGIME_HI (3.0).
+        # Released official data only — below the threshold behaves like 'growth'
+        # (base directions, no modifier), so nothing is invented either way.
+        hi = float(os.environ.get('MACRO_CPI_REGIME_HI', str(CPI_REGIME_HI_DEFAULT)))
+        latest = None
+        for event in load_history():
+            if (event.get('indicator') == 'cpi' and event.get('released')
+                    and event.get('unit') == 'y/y'
+                    and event.get('actual') is not None):
+                if latest is None or event.get('report_date', '') > latest['report_date']:
+                    latest = event
+        if latest is not None:
+            actual = float(latest['actual'])
+            block['state'] = 'inflation' if actual > hi else 'growth'
+            block['source'] = 'cpi_level'
+            block['cpi_yoy'] = round(actual, 3)
+            block['cpi_date'] = latest.get('report_date')
+            block['note'] = (f'last CPI YoY {actual:.1f}% vs {hi:g}% threshold '
+                             '(correlation regime unavailable)')
+            block['error'] = None
+        else:
+            block['error'] = block.get('error') or 'no released CPI in history'
     _regime_cache.update(stamp=now, dataset=dataset_key, value=block)
     return dict(block)
 
@@ -1054,6 +1210,191 @@ def _bundle_block(released, recomputed):
     return bundles
 
 
+def _daily_context(dataset_key, before_date):
+    """EMA200 + ATR14 from daily bars strictly before the release day."""
+    from .data import get_dataset
+    try:
+        bars = get_dataset(dataset_key)
+    except Exception:
+        return None
+    rows = []
+    for bar in bars:
+        day = str(bar.get('date') or '')[:10]
+        if not day or day >= before_date:
+            continue
+        try:
+            close = float(bar['close'])
+            high = float(bar.get('high', close))
+            low = float(bar.get('low', close))
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(close):
+            rows.append((high, low, close))
+    if not rows:
+        return None
+    kind = 'live' if dataset_key.endswith('_live') else 'synthetic'
+    ema = None
+    if len(rows) >= 200:
+        ema = rows[0][2]
+        k = 2.0 / 201.0
+        for _high, _low, close in rows:
+            ema = close * k + ema * (1.0 - k)
+    atr = None
+    if len(rows) >= 15:
+        trs = []
+        for index in range(1, len(rows)):
+            high, low, close = rows[index]
+            prev_close = rows[index - 1][2]
+            trs.append(max(high - low, abs(high - prev_close),
+                           abs(low - prev_close)))
+        atr = sum(trs[-14:]) / 14.0
+    return {'ema200': ema, 'atr14': atr, 'close': rows[-1][2],
+            'bars': len(rows), 'dataset_kind': kind}
+
+
+def _plan_sizing(entry, atr):
+    """ATR stop distance + leverage cap (informational risk framing)."""
+    if not entry or not atr or atr <= 0 or entry <= 0:
+        return None, None, None
+    distance = PLAN_ATR_MULT * atr
+    risk_fraction = distance / entry
+    leverage = min(PLAN_RISK_PCT / risk_fraction, PLAN_MAX_LEV) \
+        if risk_fraction > 0 else None
+    return distance, leverage, risk_fraction
+
+
+def _intraday_opens(release_ts):
+    """Recent 15m opens for the confirm window; (None, reason) when impossible."""
+    now = time.time()
+    age_days = (now - release_ts) / 86400.0
+    if age_days < PLAN_CONFIRM_MIN / 1440.0:
+        return None, 'confirm pending (entry not reached)'
+    if age_days > INTRADAY_LOOKBACK_DAYS:
+        return None, 'intraday history window exceeded'
+    stamp, cached = _cache['intraday']
+    if cached is None or now - stamp > 600:
+        from .live import fetch_live_series
+        dataset = os.environ.get('MACRO_PLAN_DATASET', 'btc_live')
+        try:
+            bars = fetch_live_series(dataset, tf=PLAN_TF, days=14,
+                                     allow_synthetic=False)
+        except Exception:
+            bars = []
+        _cache['intraday'] = (now, bars or [])
+        cached = bars or []
+    if not cached:
+        return None, 'intraday prices unavailable'
+    return cached, None
+
+
+def _confirm_state(release_ts, side, bars):
+    """Did BTC already move in the signal direction in the first 15 minutes?"""
+    t0 = release_ts
+    t1 = release_ts + PLAN_CONFIRM_MIN * 60
+
+    def open_asof_after(ts):
+        for bar in bars:
+            moment = bar.get('date')
+            try:
+                epoch = moment.timestamp() if hasattr(moment, 'timestamp') \
+                    else datetime.fromisoformat(str(moment)).timestamp()
+            except (TypeError, ValueError):
+                continue
+            if epoch >= ts:
+                try:
+                    return float(bar.get('open', bar.get('close')))
+                except (TypeError, ValueError):
+                    return None
+        return None
+
+    entry = open_asof_after(t0)
+    later = open_asof_after(t1)
+    if not entry or not later or entry <= 0:
+        return {'state': 'unavailable', 'reaction': None, 'entry': None,
+                'error': 'confirm bars unavailable'}
+    reaction = later / entry - 1.0
+    agree = (reaction > 0) if side > 0 else (reaction < 0)
+    return {'state': 'agree' if agree else 'disagree',
+            'reaction': round(reaction, 6), 'entry': entry, 'error': None}
+
+
+def _trade_plan(date_text, released, recomputed, verdict, gates_block):
+    """Mode A plan for the day's dominant release (informational, not advice)."""
+    if verdict not in ('BUY', 'SELL'):
+        return None
+    candidates = [event for event in released
+                  if not recomputed[event['key']]['context']]
+    if not candidates:
+        return None
+    primary = max(candidates,
+                  key=lambda event: abs(recomputed[event['key']]['contribution']))
+    metrics = recomputed[primary['key']]
+    side = 1 if verdict == 'BUY' else -1
+    try:
+        release_ts = datetime.fromisoformat(primary['release_iso']).timestamp()
+    except (TypeError, ValueError):
+        return None
+    dataset = os.environ.get('MACRO_REGIME_DATASET', 'btc')
+    ctx = _daily_context(dataset, date_text)
+    trend_state = 'unavailable'
+    ema = atr = ref_close = None
+    dataset_kind = None
+    if ctx:
+        dataset_kind = ctx.get('dataset_kind')
+        ema = ctx.get('ema200')
+        atr = ctx.get('atr14')
+        ref_close = ctx.get('close')
+        if ema is not None and ref_close is not None:
+            trend_state = 'above' if ref_close >= ema else 'below'
+    bars, confirm_error = _intraday_opens(release_ts)
+    if confirm_error:
+        confirm = {'state': 'unavailable', 'reaction': None, 'entry': None,
+                   'error': confirm_error}
+    else:
+        confirm = _confirm_state(release_ts, side, bars)
+    entry = confirm.get('entry')
+    distance, leverage, risk_fraction = _plan_sizing(entry, atr)
+    stop = None
+    if distance and entry:
+        stop = {'distance': round(distance, 2),
+                'long': round(entry - distance, 2),
+                'short': round(entry + distance, 2)}
+    plan_gates = list(gates_block.get('reasons') or [])
+    if confirm['state'] == 'disagree':
+        plan_gates.append('15m confirm disagrees')
+    elif confirm['state'] == 'unavailable':
+        plan_gates.append(f"15m confirm unavailable ({confirm.get('error')})")
+    if trend_state == 'unavailable':
+        plan_gates.append('daily trend unavailable')
+    elif side > 0 and trend_state == 'below':
+        plan_gates.append('below daily EMA200 (long blocked)')
+    elif side < 0 and trend_state == 'above':
+        plan_gates.append('above daily EMA200 (short blocked)')
+    return {
+        'release_iso': primary['release_iso'],
+        'label': primary['label'],
+        'indicator': primary['indicator'],
+        'side': side,
+        'entry_offset_min': PLAN_CONFIRM_MIN,
+        'confirm': confirm,
+        'trend': {'state': trend_state,
+                  'ema200': round(ema, 2) if ema is not None else None,
+                  'atr14': round(atr, 2) if atr is not None else None,
+                  'ref_close': round(ref_close, 2) if ref_close is not None else None,
+                  'dataset': dataset, 'dataset_kind': dataset_kind},
+        'entry': round(entry, 2) if entry else None,
+        'stop': stop,
+        'sizing': {'risk_pct': PLAN_RISK_PCT, 'max_lev': PLAN_MAX_LEV,
+                   'suggested_lev': round(leverage, 2)
+                   if leverage is not None else None,
+                   'risk_fraction': round(risk_fraction, 5)
+                   if risk_fraction is not None else None},
+        'gates': plan_gates,
+        'tradable': not plan_gates,
+        'note': 'informational plan, not financial advice',
+    }
+
+
 def day_signal(date_text, history=None, regime=None):
     history = history if history is not None else load_history()
     regime_block = regime if isinstance(regime, dict) else regime_status()
@@ -1097,13 +1438,38 @@ def day_signal(date_text, history=None, regime=None):
              'fired': metrics['fired'], 'size': metrics['size'],
              'context': metrics['context']})
     contributors.sort(key=lambda item: -abs(item['contribution']))
+    # Trade gates (ported semantics: cluster floor, conflict share, FOMC day,
+    # no-trade band) — informational; the verdict itself never changes.
+    scored_main = [recomputed[event['key']] for event in released
+                   if not recomputed[event['key']]['context']]
+    net_values = [metrics['contribution'] for metrics in scored_main]
+    conflict = _conflict_ratio(net_values)
+    cluster_weight = sum(BY_ID[event['indicator']]['weight'] for event in released
+                         if not recomputed[event['key']]['context'])
+    fomc_day = date_text in (_cache.get('fomc') or [])
+    reasons = []
+    if cluster_weight < MIN_CLUSTER_WEIGHT - 1e-9:
+        reasons.append(f'cluster weight {cluster_weight:.2f} < {MIN_CLUSTER_WEIGHT:g}')
+    if conflict > CONFLICT_MAX:
+        reasons.append(f'releases conflict {conflict:.2f} > {CONFLICT_MAX:g}')
+    if fomc_day:
+        reasons.append('FOMC day')
+    if verdict == 'NEUTRAL':
+        reasons.append('score inside no-trade band')
+    gates = {'tradable': not reasons, 'reasons': reasons,
+             'conflict': round(conflict, 3),
+             'cluster_weight': round(cluster_weight, 3),
+             'fomc_day': fomc_day}
+    plan = _trade_plan(date_text, released, recomputed, verdict, gates)
     return {'date': date_text, 'verdict': verdict, 'score': round(net, 4),
             'confidence': confidence, 'released': len(released),
             'contributors': contributors,
             'bundles': _bundle_block(released, recomputed),
             'regime': regime_block,
             'composite': _composite_block(history, recomputed, date_text,
-                                          regime_state)}
+                                          regime_state),
+            'gates': gates,
+            'plan': plan}
 
 
 def latest_signal():

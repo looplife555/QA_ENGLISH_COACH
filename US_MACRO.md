@@ -47,6 +47,15 @@ The16 indicators from the strategy list, matched to Forex Factory calendar title
    otherwise NEUTRAL. Confidence = `100 × |net| / (|net| + 0.9)`.
 8. **Bundles**: releases sharing the same minute are also summed into a bundle
    chip (e.g. NFP + unemployment + wage growth, or headline CPI + core CPI).
+9. **Trade gates** (ported from the macro_signal.py review, informational — the
+   verdict never changes): the signal reports `tradable` plus reasons when
+   - the release cluster's total weight is below **0.7** (a lone claims/housing
+     release cannot carry a day), or
+   - opposing contributions exceed **40%** of the total flow
+     (`conflict = min(pos, neg) / (pos + neg)`), or
+   - it is an **FOMC day** (schedule contains *Fed Interest Rate Decision* /
+     FOMC meeting-statement-press titles), or
+   - the day verdict is NEUTRAL (score inside the no-trade band).
 
 All quality/z/fire values are recomputed **at read time** from stored
 actual/forecast/history, so weight or regime changes apply retroactively; the
@@ -62,7 +71,14 @@ regime (FRED `DGS10` + the `MACRO_REGIME_DATASET` series, default `btc`):
 | < −0.25 | inflation | growth-type directions flip (strong growth data = hawkish = bearish, weak labor = dovish = bullish); inflation-type signs unchanged |
 | > +0.25 | growth | base direction table as-is |
 | −0.25…+0.25 | neutral | base signs, all contributions ×0.5 |
-| no key / <40 aligned days | unavailable | **no modifier at all** — never guessed |
+| no key / <40 aligned days | unavailable* | **no modifier at all** — never guessed |
+
+\* **CPI-level fallback**: when the correlation regime is unavailable, the last
+released CPI YoY is compared against `MACRO_CPI_REGIME_HI` (default **3.0%**):
+above → `inflation` (same sign-flip effect), at/below → `growth` (base
+directions — identical to no modifier). The chip labels the source
+(`CPI x.x% fallback`); with neither DGS10 nor a released CPI in history the
+regime stays `unavailable`. Released official data only — nothing is guessed.
 
 The dataset series is read from the app's dataset loader; when it is synthetic
 (the default demo series) the chip is labelled *(synthetic)* so the regime is
@@ -81,6 +97,23 @@ The heatmap shows the direction-adjusted `quality` per indicator per report date
 (green = bullish surprise, red = bearish surprise). Events with no actual yet show
 as pending, contribute nothing, and never appear as scored cells.
 
+## Trade plan (Mode A, informational)
+
+When the day verdict is BUY/SELL, the signal card also shows a plan for the
+day's dominant release — a risk *frame*, not an order:
+
+- **Confirm**: BTC's move from the release minute to +15 minutes
+  (`MACRO_PLAN_DATASET`, default `btc_live`, 15m bars). `agree` / `disagree` /
+  `unavailable` — intraday history only reaches back ~10 days, and older
+  releases report `unavailable` honestly instead of guessing.
+- **Trend gate**: EMA200 + ATR14 on daily bars strictly before the release day
+  (same dataset as the regime). Long only above the EMA, short only below.
+- **Stop & sizing**: stop distance = `1.5 × ATR14` from the confirm entry;
+  leverage suggestion = `min(1% risk / stop-fraction, 3×)` — framing only, no
+  order is ever placed.
+- The plan repeats the day gates plus `15m confirm disagrees` and trend-block
+  reasons; `tradable: false` means every listed reason must clear first.
+
 ## Data sources and provenance
 
 | Layer | Source | Notes |
@@ -88,7 +121,7 @@ as pending, contribute nothing, and never appear as scored cells.
 | Schedule, impact, consensus, previous | Forex Factory weekly JSON (`nfs.faireconomy.media/ff_calendar_thisweek.json` + `nextweek`) | Public export; refreshed at most every30 minutes (the file itself updates hourly;2 requests /5 minutes is the upstream limit — override with `US_MACRO_FF_URLS` if you host your own mirror) |
 | Actuals: CPI (headline + core), PPI, unemployment, NFP, wage growth, JOLTS | **BLS public API v1** (keyless, one batched query per6 hours) | Authoritative; current values include normal revisions |
 | Actuals: GDP q/q, retail sales, PCE (headline y/y + core m/m), initial claims, house price index, DGS10 (regime) | **FRED** — requires a free `FRED_API_KEY` (https://fred.stlouisfed.org/docs/api/api_key.html) | Without the key these indicators stay *pending* and the regime shows *unavailable* |
-| Actuals: Manufacturing/Services PMI, ADP, MBA mortgage | **Trading Economics calendar** — optional, requires your own `TRADINGECONOMICS_API_KEY` | With the key: mapped actuals attach with source `te`. Without it: these indicators stay pending and the status line says `TE key not set` — never guessed |
+| Actuals: Manufacturing/Services PMI, ADP, MBA mortgage | **Trading Economics calendar** — optional, requires your own `TRADINGECONOMICS_API_KEY` | With the key: mapped actuals attach with source `te`, and a one-time **history backfill** (default365 days, `US_MACRO_TE_BACKFILL_DAYS`, chunked85 days/request) warm-starts the rolling z — coverage-deduped so schedule releases are never duplicated (`backfilled: true` on those records, count shown in the status line). Without the key: these indicators stay pending and the status line says `TE key not set` — never guessed |
 | Regime returns | App dataset (`MACRO_REGIME_DATASET`, default `btc`) | Daily closes of the named dataset; synthetic datasets are labelled as such |
 
 The Forex Factory export **does not contain actual values** (confirmed upstream),
@@ -128,5 +161,7 @@ after the release timestamp — upcoming events can never show a value early.
 - `GET /api/macro/status` — provider states (ff/bls/fred/te/history) and history count.
 - `GET /api/macro/calendar?days_back=7` — mapped events (released + upcoming).
 - `GET /api/macro/signal?date=YYYY-MM-DD` — day aggregate (latest by default),
-  including `regime`, `composite` and same-minute `bundles`.
+  including `regime`, `composite`, same-minute `bundles`, trade `gates`
+  (`tradable`/`reasons`/`conflict`/`cluster_weight`/`fomc_day`) and the
+  informational Mode A `plan`.
 - `GET /api/macro/heatmap?days=30` — indicator × report-date score matrix.

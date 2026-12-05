@@ -1420,8 +1420,9 @@ HTML_PAGE = """<!doctype html>
   .mc-verdict-sell { background: #4a1515; color: #ff7b72; border: 1px solid #ff7b7255; }
   .mc-verdict-neutral { background: #303030; color: #999; border: 1px solid #555; }
   .mc-bar { width: 160px; height: 8px; background: var(--panel2); border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
-  .mc-regime, .mc-composite { font-size: 12px; margin-top: 6px; }
+  .mc-regime, .mc-composite, .mc-gates, .mc-plan, .mc-plan-gates { font-size: 12px; margin-top: 6px; }
   .mc-bundles { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+  .mc-skip { color: #e3a008; }
   .mc-bar span { display: block; height: 100%; background: #58a6ff; }
   .trades-wrap { padding: 12px 16px 16px 16px; background: var(--panel2); }
   .trades-wrap .trades-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
@@ -3669,7 +3670,8 @@ async function mcRefreshAll() {
     }
     if (sources.te) {
       if (!sources.te.configured) bits.push("TE key not set");
-      else if (sources.te.fetched) bits.push("TE calendar ok");
+      else if (sources.te.fetched) bits.push("TE calendar ok"
+        + (sources.te.backfill ? ` · backfill ${sources.te.backfill}` : ""));
       else bits.push("TE: " + (sources.te.error || "no data"));
     }
     if (cal.errors && cal.errors.ff) bits.push("schedule: " + cal.errors.ff);
@@ -3730,6 +3732,9 @@ function mcChipsBlock(sig) {
     let regimeText;
     if (rg.state === "unavailable") {
       regimeText = "Regime: unavailable" + (rg.error ? ` (${rg.error})` : "");
+    } else if (rg.source === "cpi_level") {
+      regimeText = `Regime: ${rg.state} \u00b7 CPI ${mcNum(rg.cpi_yoy, 1)}% fallback`
+        + (rg.cpi_date ? ` (${rg.cpi_date})` : "");
     } else {
       const corr = (rg.corr >= 0 ? "+" : "") + mcNum(rg.corr);
       regimeText = `Regime: ${rg.state} \u00b7 corr ${corr} \u00b7 ${rg.dataset}`
@@ -3753,6 +3758,34 @@ function mcChipsBlock(sig) {
         : b.verdict === "SELL" ? "mc-verdict-sell" : "mc-verdict-neutral";
       return `<span class="mc-verdict ${cls}" style="font-size:11px">${names} \u00d7${b.count} ${total}</span>`;
     }).join("") + `</div>`;
+  }
+  const g = sig.gates;
+  if (g) {
+    const gateText = g.tradable
+      ? `Gates: tradable \u00b7 conflict ${mcNum(g.conflict)} \u00b7 weight ${mcNum(g.cluster_weight)}`
+      : `Gates: SKIP \u2014 ${g.reasons.join("; ")} \u00b7 conflict ${mcNum(g.conflict)} \u00b7 weight ${mcNum(g.cluster_weight)}`;
+    html += `<div class="mc-gates${g.tradable ? "" : " mc-skip"}">${esc(gateText)}</div>`;
+  }
+  const pl = sig.plan;
+  if (pl) {
+    const side = pl.side > 0 ? "LONG" : "SHORT";
+    let line = `Plan: ${side} ${pl.label} \u00b7 confirm ${pl.confirm.state}`
+      + (pl.confirm.reaction !== null && pl.confirm.reaction !== undefined
+        ? ` (${(pl.confirm.reaction * 100).toFixed(2)}%)` : "")
+      + ` \u00b7 trend ${pl.trend.state}`
+      + (pl.trend.ema200 !== null && pl.trend.ema200 !== undefined
+        ? ` EMA ${mcNum(pl.trend.ema200)}` : "");
+    if (pl.stop && pl.stop.distance) {
+      line += ` \u00b7 stop \u00b1${Math.round(pl.stop.distance)}`;
+      if (pl.sizing && pl.sizing.suggested_lev !== null
+          && pl.sizing.suggested_lev !== undefined) {
+        line += ` \u00b7 lev\u2264${pl.sizing.suggested_lev}`;
+      }
+    }
+    html += `<div class="mc-plan muted">${esc(line)}</div>`;
+    html += pl.tradable
+      ? `<div class="mc-plan-gates muted">Plan: ready (informational)</div>`
+      : `<div class="mc-plan-gates mc-skip">Plan SKIP: ${esc(pl.gates.join("; "))}</div>`;
   }
   return html;
 }
