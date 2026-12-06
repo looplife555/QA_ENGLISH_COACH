@@ -123,11 +123,29 @@ day's dominant release — a risk *frame*, not an order:
 | Actuals: GDP q/q, retail sales, PCE (headline y/y + core m/m), initial claims, house price index, DGS10 (regime) | **FRED** — requires a free `FRED_API_KEY` (https://fred.stlouisfed.org/docs/api/api_key.html) | Without the key these indicators stay *pending* and the regime shows *unavailable* |
 | Actuals: Manufacturing/Services PMI, ADP, MBA mortgage | **Trading Economics calendar** — optional, requires your own `TRADINGECONOMICS_API_KEY` | With the key: mapped actuals attach with source `te`, and a one-time **history backfill** (default365 days, `US_MACRO_TE_BACKFILL_DAYS`, chunked85 days/request) warm-starts the rolling z — coverage-deduped so schedule releases are never duplicated (`backfilled: true` on those records, count shown in the status line). Without the key: these indicators stay pending and the status line says `TE key not set` — never guessed |
 | Regime returns | App dataset (`MACRO_REGIME_DATASET`, default `btc`) | Daily closes of the named dataset; synthetic datasets are labelled as such |
+| Optional second aggregator + point-in-time metadata | **Narwhal economics calendar** (`api.narwhalapi.com`) — optional, requires your own `NARWHAL_API_KEY` | Fills releases that have no official source, carries `version`/`observed_at` onto records, **holds back provisional (publisher-unconfirmed) actuals**, and can one-time backfill (`US_MACRO_NARWHAL_BACKFILL_DAYS`, default365,90-day chunks) to warm history. Endpoint unverifiable from restricted sandboxes — every failure degrades to an honest `Narwhal: …` status error; titles always route through **our** `ALIAS_MAP`, never provider label rules |
+
+**Attach priority** (never second-hand over first-hand): official publishers
+(BLS/FRED) → Trading Economics → Narwhal. Aggregators only fill releases the
+publishers don't serve (PMI, ADP, MBA, ...).
 
 The Forex Factory export **does not contain actual values** (confirmed upstream),
 so actuals always come from the official providers above. Everything is stored
 locally in `ASTRO_CACHE_DIR` (`us_macro_history.json`, `us_macro_ff.json`), which
 is why the heatmap fills in over time as reports come out while the app runs.
+
+### Point-in-time provenance
+
+Every history record carries `forecast_captured_at` / `actual_captured_at` —
+when *we* first observed that exact value. Re-refreshes never slide the stamps
+forward while the value is unchanged. When a released actual **changes** across
+fetches (a publisher revision), the superseded value is preserved on the record
+as `versions[] = [{captured_at, actual, source, version?}]`, `revised: true` is
+set (shown as ↻ in the calendar), and `previous_revised_from` keeps the prior
+number. Scoring always uses the latest official value; the versions list is the
+audit trail. Revision capture happens while a release is still in the active
+schedule window (or on a re-backfill) — values revised after the release leaves
+the window keep their last observed state.
 Sources and errors are shown live in the tab's status line; a failed provider is
 reported, never papered over.
 
@@ -145,8 +163,10 @@ after the release timestamp — upcoming events can never show a value early.
   seen while the app is running (plus anything kept in the local history file).
   Rolling z needs12+ prior surprises of the same indicator; before that the fixed
   per-indicator scale is used.
-- Revisions: BLS/FRED return current (possibly revised) values, not the
-  first-print vintage.
+- Revisions: BLS/FRED return current values; revisions are captured in
+  `versions[]` while the release is in the active window (see provenance
+  above), but the first-print vintage *before our first observation* cannot be
+  reconstructed retroactively.
 - The direction table encodes a *risk-asset* view (hot inflation bearish, weak
   labor bearish). It is a convention, not a law — USD, bonds and gold often
   disagree with equities on the same print. The regime filter flips growth-type
@@ -158,7 +178,7 @@ after the release timestamp — upcoming events can never show a value early.
 
 ## API
 
-- `GET /api/macro/status` — provider states (ff/bls/fred/te/history) and history count.
+- `GET /api/macro/status` — provider states (ff/bls/fred/te/narwhal/history) and history count.
 - `GET /api/macro/calendar?days_back=7` — mapped events (released + upcoming).
 - `GET /api/macro/signal?date=YYYY-MM-DD` — day aggregate (latest by default),
   including `regime`, `composite`, same-minute `bundles`, trade `gates`

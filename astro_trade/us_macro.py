@@ -16,6 +16,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 SOURCE_LABEL = 'Forex Factory weekly calendar (faireconomy.media JSON)'
@@ -46,6 +47,16 @@ REGIME_TTL = 3600.0
 TE_TTL = 1800.0
 TE_URL = 'https://api.tradingeconomics.com/calendar'
 TE_CHUNK_DAYS = 85
+NARWHAL_URL = 'https://api.narwhalapi.com/v1/economics/calendar'
+NARWHAL_TTL = 1800.0
+NARWHAL_MAX_PAGES = 20
+NARWHAL_MAX_DETAILS = int(os.environ.get('US_MACRO_NARWHAL_MAX_DETAILS', '300'))
+NARWHAL_BACKFILL_DAYS_DEFAULT = 365
+NARWHAL_NAME_HINTS = (
+    'cpi', 'ppi', 'pce', 'payroll', 'non-farm', 'nonfarm', 'unemployment',
+    'claims', 'jolts', 'gdp', 'retail sales', 'pmi', 'ism', 'mortgage',
+    'house price', 'home price', 'wage', 'hourly earnings', 'adp',
+    'employment change', 'job openings')
 TE_BACKFILL_DAYS_DEFAULT = 365
 MIN_CLUSTER_WEIGHT = 0.7
 CONFLICT_MAX = 0.40
@@ -169,7 +180,8 @@ BY_ID['mba']['weight'] = 0.1
 _cache = {'ff': (0.0, None), 'bls': (0.0, None), 'fred': (0.0, None),
           'te': (0.0, None), 'history': None, 'last_error': {},
           'fomc': None, 'te_backfill': None, 'te_backfill_count': 0,
-          'intraday': (0.0, None)}
+          'narwhal': (0.0, None), 'narwhal_backfill': None,
+          'narwhal_backfill_count': 0, 'intraday': (0.0, None)}
 _regime_cache = {'stamp': 0.0, 'dataset': None, 'value': None}
 
 
@@ -195,6 +207,9 @@ def reset_state():
     _cache['fomc'] = None
     _cache['te_backfill'] = None
     _cache['te_backfill_count'] = 0
+    _cache['narwhal'] = (0.0, None)
+    _cache['narwhal_backfill'] = None
+    _cache['narwhal_backfill_count'] = 0
     _cache['intraday'] = (0.0, None)
     _regime_cache.update(stamp=0.0, dataset=None, value=None)
 
@@ -478,6 +493,243 @@ def _te_ingest(payload, rows):
     return rows
 
 
+def _narwhal_headers(key):
+    return {'Authorization': f'Bearer {key}', 'Accept': 'application/json'}
+
+
+def _narwhal_sleep():
+    try:
+        seconds = float(os.environ.get('US_MACRO_NARWHAL_SLEEP', '0.15'))
+    except ValueError:
+        seconds = 0.15
+    if seconds > 0:
+        time.sleep(seconds)
+
+
+def _narwhal_importance(raw):
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return {3: 'High', 2: 'Medium', 1: 'Low'}.get(int(raw), 'Medium')
+    text = str(raw or '').strip().lower()
+    if text in ('high', '3'):
+        return 'High'
+    if text in ('low', '1'):
+        return 'Low'
+    return 'Medium'
+
+
+def _narwhal_unit_ok(unit, value):
+    """Reject a value whose measure clearly belongs to the other rate."""
+    hint = ' '.join(str(value.get(field) or '')
+                    for field in ('measure', 'unit', 'transformation')).lower()
+    if 'mom' in hint or 'm/m' in hint:
+        return unit == 'm/m'
+    if 'yoy' in hint or 'y/y' in hint:
+        return unit == 'y/y'
+    return True
+
+
+def _narwhal_name_candidate(name):
+    """Cheap pre-filter so unmapped releases never cost a detail call."""
+    lowered = str(name or '').lower()
+    if map_event({'title': name}):
+        return True
+    return any(hint in lowered for hint in NARWHAL_NAME_HINTS)
+
+
+def _narwhal_list_page(key, params):
+    url = f'{NARWHAL_URL}?{urlencode(params)}'
+    payload = _http_json(url, headers=_narwhal_headers(key))
+    if isinstance(payload, list):
+        return payload, None
+    if isinstance(payload, dict):
+        items = (payload.get('releases') or payload.get('data')
+                 or payload.get('items') or [])
+        if not items:
+            message = (payload.get('Message') or payload.get('error')
+                       or payload.get('message') or json.dumps(payload)[:160])
+            raise MacroError(f'Narwhal: {message}', 502)
+        cursor = payload.get('next_cursor') or payload.get('nextCursor')
+        return items, cursor
+    raise MacroError('unexpected Narwhal payload', 502)
+
+
+def _narwhal_detail_rows(detail, rows):
+    """Map one release detail into {(indicator, unit, utc_date): row}.
+
+    Titles route through OUR ALIAS_MAP (never their label rules); only
+    confirmed (non-provisional) actuals are accepted.
+    """
+    release_id = detail.get('release_id') or detail.get('id')
+    name = detail.get('name') or detail.get('event')
+    at = detail.get('at') or detail.get('date')
+    if not release_id or not name or not at:
+        return 0
+    utc_day = str(at)[:10]
+    if len(utc_day) != 10 or utc_day[4] != '-':
+        return 0
+    added = 0
+    for value in detail.get('values') or []:
+        if not isinstance(value, dict):
+            continue
+        if value.get('provisional') in (True, 1, '1', 'true', 'True'):
+            continue  # publisher-unconfirmed prints are never scored
+        actual = parse_number(value.get('actual'))
+        if actual is None:
+            continue
+        measure = str(value.get('measure') or value.get('concept') or '').strip()
+        mapped = None
+        for title in (f'{name} {measure}'.strip(), name):
+            candidate = map_event({'title': title})
+            if candidate and _narwhal_unit_ok(candidate[1], value):
+                mapped = candidate
+                break
+        if mapped is None:
+            continue
+        rows[(mapped[0], mapped[1], utc_day)] = {
+            'actual': actual,
+            'forecast': parse_number(value.get('consensus')),
+            'previous': parse_number(value.get('previous')),
+            'forecast_text': value.get('consensus'),
+            'previous_text': value.get('previous'),
+            'title': name,
+            'date': str(at),
+            'impact': _narwhal_importance(detail.get('importance')),
+            'importance': detail.get('importance'),
+            'version': detail.get('version'),
+            'observed_at': detail.get('observed_at'),
+            'previous_revised_from': parse_number(
+                value.get('previous_revised_from')),
+            'release_id': release_id}
+        added += 1
+    return added
+
+
+def fetch_narwhal(force=False):
+    """Optional Narwhal calendar window (actuals fallback + version metadata).
+
+    Requires NARWHAL_API_KEY. The endpoint is unverifiable from restricted
+    sandboxes, so every failure degrades to an honest status error.
+    """
+    key = os.environ.get('NARWHAL_API_KEY', '').strip()
+    now = time.time()
+    stamp, cached = _cache['narwhal']
+    if not key:
+        _cache['last_error']['narwhal'] = 'NARWHAL_API_KEY not set'
+        return cached or {}
+    if not force and cached is not None and now - stamp < NARWHAL_TTL:
+        return cached
+    today = datetime.now(timezone.utc).date()
+    start = today - timedelta(days=7)
+    end = today + timedelta(days=14)
+    rows = {}
+    errors = []
+    cursor = None
+    pages = 0
+    details = 0
+    while pages < NARWHAL_MAX_PAGES and details < NARWHAL_MAX_DETAILS:
+        params = {'countries': 'USA', 'start_date': start.isoformat(),
+                  'end_date': end.isoformat(), 'limit': 100}
+        if cursor:
+            params['cursor'] = cursor
+        try:
+            items, cursor = _narwhal_list_page(key, params)
+        except (MacroError, HTTPError, URLError, OSError, ValueError) as exc:
+            errors.append(str(exc))
+            break
+        pages += 1
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            name = item.get('name') or item.get('event')
+            release_id = item.get('release_id') or item.get('id')
+            if not release_id or not _narwhal_name_candidate(name):
+                continue
+            detail_url = f'{NARWHAL_URL}/{release_id}'
+            try:
+                detail = _http_json(detail_url, headers=_narwhal_headers(key))
+            except (MacroError, HTTPError, URLError, OSError, ValueError) as exc:
+                errors.append(str(exc))
+                continue
+            if isinstance(detail, dict) and 'values' not in detail                     and not detail.get('release_id'):
+                errors.append(str(detail.get('Message') or detail.get('error')
+                                  or 'Narwhal detail error'))
+                continue
+            details += 1
+            _narwhal_detail_rows(detail, rows)
+            _narwhal_sleep()
+        if not cursor:
+            break
+    _cache['narwhal'] = (now, rows)
+    if errors:
+        _cache['last_error']['narwhal'] = errors[0][:200]
+    else:
+        _cache['last_error'].pop('narwhal', None)
+    return rows
+
+
+def backfill_narwhal(force=False):
+    """One-time longer Narwhal pull (chunked) to warm history/z-scores."""
+    key = os.environ.get('NARWHAL_API_KEY', '').strip()
+    if not key:
+        return {}
+    cached = _cache.get('narwhal_backfill')
+    if cached is not None and not force:
+        return cached
+    days = int(os.environ.get('US_MACRO_NARWHAL_BACKFILL_DAYS',
+                              str(NARWHAL_BACKFILL_DAYS_DEFAULT)))
+    today = datetime.now(timezone.utc).date()
+    start = today - timedelta(days=max(days, 90))
+    rows = dict(_cache['narwhal'][1] or {})
+    errors = []
+    chunk_start = start
+    details_budget = NARWHAL_MAX_DETAILS
+    while chunk_start < today and details_budget > 0:
+        chunk_end = min(chunk_start + timedelta(days=90), today)
+        cursor = None
+        pages = 0
+        while pages < NARWHAL_MAX_PAGES:
+            params = {'countries': 'USA', 'start_date': chunk_start.isoformat(),
+                      'end_date': chunk_end.isoformat(), 'limit': 100}
+            if cursor:
+                params['cursor'] = cursor
+            try:
+                items, cursor = _narwhal_list_page(key, params)
+            except (MacroError, HTTPError, URLError, OSError, ValueError) as exc:
+                errors.append(str(exc))
+                break
+            pages += 1
+            for item in items:
+                if details_budget <= 0:
+                    break
+                if not isinstance(item, dict):
+                    continue
+                name = item.get('name') or item.get('event')
+                release_id = item.get('release_id') or item.get('id')
+                if not release_id or not _narwhal_name_candidate(name):
+                    continue
+                try:
+                    detail = _http_json(f'{NARWHAL_URL}/{release_id}',
+                                        headers=_narwhal_headers(key))
+                except (MacroError, HTTPError, URLError, OSError, ValueError) as exc:
+                    errors.append(str(exc))
+                    continue
+                if not isinstance(detail, dict):
+                    continue
+                details_budget -= 1
+                _narwhal_detail_rows(detail, rows)
+                _narwhal_sleep()
+            if not cursor:
+                break
+        chunk_start = chunk_end
+    _cache['narwhal'] = (time.time(), rows)
+    _cache['narwhal_backfill'] = rows
+    if errors:
+        _cache['last_error']['narwhal_backfill'] = errors[0][:200]
+    else:
+        _cache['last_error'].pop('narwhal_backfill', None)
+    return rows
+
+
 def backfill_te(force=False):
     """Pull past TE actual+consensus rows (chunked) to warm-start rolling z.
 
@@ -536,9 +788,15 @@ def _backfill_records(rows, schedule, now_ts, prior_history):
             continue
         if not row.get('title') or not row.get('date'):
             continue
+        impact = row.get('impact')
+        if impact not in ('High', 'Medium', 'Low'):
+            try:
+                impact = importance_map.get(int(row.get('importance') or 2),
+                                            'Medium')
+            except (TypeError, ValueError):
+                impact = 'Medium'
         raw = {'title': row['title'], 'date': row['date'],
-               'impact': importance_map.get(int(row.get('importance') or 2),
-                                            'Medium'),
+               'impact': impact,
                'forecast': row.get('forecast_text') if row.get('forecast_text')
                is not None else row.get('forecast'),
                'previous': row.get('previous_text') if row.get('previous_text')
@@ -667,13 +925,14 @@ def _match_actual(spec, release_date, ff_previous):
 
 
 def _attach_actual(event, indicator, unit, release_dt, now_ts):
+    """Return (actual, source, ref, extras) or None.
+
+    Priority: official publishers (BLS/FRED) first, then optional
+    aggregators (Trading Economics, Narwhal) — a publisher value always
+    beats a second-hand one.
+    """
     if release_dt.timestamp() > now_ts + 60:
         return None  # never pre-commit an actual before the release time
-    te_rows = _cache['te'][1] or {}
-    te_hit = te_rows.get((indicator['id'], unit,
-                          release_dt.astimezone(timezone.utc).date().isoformat()))
-    if te_hit is not None:
-        return te_hit['actual'], 'te', None
     forecast = parse_number(event.get('forecast'))
     previous = parse_number(event.get('previous'))
     for spec in indicator['actuals']:
@@ -682,7 +941,19 @@ def _attach_actual(event, indicator, unit, release_dt, now_ts):
         ref, value = _match_actual(spec, release_dt.date(), previous)
         if value is None:
             continue
-        return value, spec['src'], ref
+        return value, spec['src'], ref, None
+    utc_day = release_dt.astimezone(timezone.utc).date().isoformat()
+    te_rows = _cache['te'][1] or {}
+    te_hit = te_rows.get((indicator['id'], unit, utc_day))
+    if te_hit is not None:
+        return te_hit['actual'], 'te', None, None
+    nw_rows = _cache['narwhal'][1] or {}
+    nw_hit = nw_rows.get((indicator['id'], unit, utc_day))
+    if nw_hit is not None:
+        return nw_hit['actual'], 'narwhal', None, {
+            'version': nw_hit.get('version'),
+            'observed_at': nw_hit.get('observed_at'),
+            'previous_revised_from': nw_hit.get('previous_revised_from')}
     return None
 
 
@@ -749,9 +1020,11 @@ def evaluate_event(raw, indicator_id, unit, now_ts=None, prior_history=None):
     previous = parse_number(raw.get('previous'))
     attached = _attach_actual(raw, indicator, unit, release_dt, now_ts)
     if attached:
-        actual, actual_source, ref = attached
+        actual, actual_source, ref, extras = attached
     else:
-        actual, actual_source, ref = None, None, None
+        actual, actual_source, ref, extras = None, None, None, None
+    extras = extras or {}
+    captured_iso = datetime.fromtimestamp(now_ts, timezone.utc).isoformat()
     z = None
     if actual is not None and forecast is not None:
         priors = [e.get('surprise') for e in (prior_history or [])
@@ -790,6 +1063,11 @@ def evaluate_event(raw, indicator_id, unit, now_ts=None, prior_history=None):
         'actual': actual,
         'actual_source': actual_source,
         'actual_ref': ref,
+        'forecast_captured_at': captured_iso if forecast is not None else None,
+        'actual_captured_at': captured_iso if actual is not None else None,
+        'actual_version': extras.get('version'),
+        'actual_observed_at': extras.get('observed_at'),
+        'previous_revised_from': extras.get('previous_revised_from'),
         'surprise': surprise,
         'quality': quality,
         'contribution': contribution,
@@ -849,16 +1127,60 @@ def save_history(events):
 
 
 def merge_history(records):
+    """Upsert with point-in-time provenance (P1):
+
+    - first-capture stamps are preserved while the value is unchanged, so a
+      re-refresh never slides `*_captured_at` forward;
+    - a changed released actual is treated as a *revision*: the superseded
+      value is pushed onto `versions[]`, `revised`/`previous_revised_from`
+      are set, and scoring keeps using the latest official value.
+    """
     history = load_history()
     by_key = {event.get('key'): event for event in history}
     for record in records:
         if not record or not record.get('key'):
             continue
         existing = by_key.get(record['key'])
-        # Keep the richer record: an actual never reverts to pending.
-        if existing and existing.get('actual') is not None and record.get('actual') is None:
+        if existing is None:
+            by_key[record['key']] = record
             continue
-        by_key[record['key']] = record
+        # Keep the richer record: an actual never reverts to pending.
+        if existing.get('actual') is not None and record.get('actual') is None:
+            continue
+        merged = dict(record)
+        if (merged.get('forecast') == existing.get('forecast')
+                and existing.get('forecast_captured_at')):
+            merged['forecast_captured_at'] = existing['forecast_captured_at']
+        old_actual = existing.get('actual')
+        new_actual = merged.get('actual')
+        if old_actual is not None and new_actual is not None:
+            if old_actual != new_actual:
+                # Revision: preserve the superseded value as a version.
+                versions = list(existing.get('versions') or [])
+                entry = {'captured_at': existing.get('actual_captured_at'),
+                         'actual': old_actual,
+                         'source': existing.get('actual_source')}
+                if existing.get('actual_version') is not None:
+                    entry['version'] = existing['actual_version']
+                versions.append(entry)
+                merged['versions'] = versions[-5:]
+                merged['revised'] = True
+                merged['previous_revised_from'] = old_actual
+            else:
+                merged['actual_captured_at'] = (
+                    existing.get('actual_captured_at')
+                    or merged.get('actual_captured_at'))
+                if existing.get('versions'):
+                    merged['versions'] = existing['versions']
+                if existing.get('revised'):
+                    merged['revised'] = True
+                if merged.get('previous_revised_from') is None:
+                    merged['previous_revised_from'] = existing.get(
+                        'previous_revised_from')
+                for field in ('actual_version', 'actual_observed_at'):
+                    if merged.get(field) is None and existing.get(field) is not None:
+                        merged[field] = existing[field]
+        by_key[record['key']] = merged
     return save_history(list(by_key.values()))
 
 
@@ -874,6 +1196,7 @@ def refresh(force=False):
     fetch_bls(force=force)
     fetch_fred(force=force)
     fetch_te(force=force)
+    fetch_narwhal(force=force)
     now_ts = time.time()
     prior_history = load_history()
     fomc_dates = set()
@@ -890,6 +1213,13 @@ def refresh(force=False):
             backfilled = _backfill_records(backfill_rows, schedule,
                                            now_ts, prior_history)
             _cache['te_backfill_count'] = len(backfilled)
+    if os.environ.get('NARWHAL_API_KEY', '').strip():
+        narwhal_rows = backfill_narwhal()
+        if narwhal_rows:
+            nw_records = _backfill_records(
+                narwhal_rows, schedule, now_ts, prior_history + backfilled)
+            backfilled = backfilled + nw_records
+            _cache['narwhal_backfill_count'] = len(nw_records)
     records = []
     others = []
     for raw in schedule or []:
@@ -905,8 +1235,11 @@ def refresh(force=False):
         if record:
             records.append(record)
     history = merge_history(records + backfilled)
+    merged_by_key = {event.get('key'): event for event in history}
+    display_events = [merged_by_key.get(record.get('key'), record)
+                      for record in records]
     result = {
-        'events': records,
+        'events': display_events,
         'backfilled': backfilled,
         'fomc_days': sorted(fomc_dates),
         'other_us_events': others,
@@ -922,7 +1255,7 @@ def refresh(force=False):
 
 def status_sources():
     states = {}
-    for name in ('ff', 'bls', 'fred', 'te'):
+    for name in ('ff', 'bls', 'fred', 'te', 'narwhal'):
         stamp, payload = _cache[name]
         state = {'fetched': bool(payload), 'cached_at': stamp or None,
                  'error': _cache['last_error'].get(name)}
@@ -939,6 +1272,11 @@ def status_sources():
                 os.environ.get('TRADINGECONOMICS_API_KEY', '').strip())
             if _cache.get('te_backfill_count'):
                 state['backfill'] = _cache['te_backfill_count']
+        if name == 'narwhal':
+            state['configured'] = bool(
+                os.environ.get('NARWHAL_API_KEY', '').strip())
+            if _cache.get('narwhal_backfill_count'):
+                state['backfill'] = _cache['narwhal_backfill_count']
         states[name] = state
     states['history'] = {'count': len(load_history())}
     return states

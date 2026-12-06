@@ -3674,6 +3674,12 @@ async function mcRefreshAll() {
         + (sources.te.backfill ? ` · backfill ${sources.te.backfill}` : ""));
       else bits.push("TE: " + (sources.te.error || "no data"));
     }
+    if (sources.narwhal) {
+      if (!sources.narwhal.configured) bits.push("NARWHAL key not set");
+      else if (sources.narwhal.fetched) bits.push("Narwhal ok"
+        + (sources.narwhal.backfill ? ` · backfill ${sources.narwhal.backfill}` : ""));
+      else bits.push("Narwhal: " + (sources.narwhal.error || "no data"));
+    }
     if (cal.errors && cal.errors.ff) bits.push("schedule: " + cal.errors.ff);
     statusEl.textContent = bits.join(" \u00b7 ") + ` \u00b7 ${cal.history_count} events in history`;
     mcRenderCalendar(cal);
@@ -3827,10 +3833,11 @@ function mcRenderCalendar(cal) {
     const cls = e.verdict === "BUY" ? "pnl-pos" : e.verdict === "SELL" ? "pnl-neg" : "";
     const surprise = (e.surprise === null || e.surprise === undefined) ? "\u2014"
       : (e.surprise >= 0 ? "+" : "") + mcNum(e.surprise);
+    const revMark = e.revised ? ` <span title="revised: prior ${esc(String(e.previous_revised_from))} kept in history versions">\u21bb</span>` : "";
     return `<tr><td style="text-align:left">${esc(time)}</td>` +
       `<td style="text-align:left">${esc(e.label)}</td><td>${esc(e.impact)}</td>` +
       `<td>${esc(actual)}</td><td>${mcNum(e.forecast)}</td><td>${mcNum(e.previous)}</td>` +
-      `<td>${surprise}</td><td class="${cls}">${esc(e.verdict)}</td>` +
+      `<td>${surprise}</td><td class="${cls}">${esc(e.verdict)}${revMark}</td>` +
       `<td>${esc(e.actual_source || (e.mapped === false ? "schedule only" : "\u2014"))}</td></tr>`;
   };
   const table = rows => `<table class="trades-table"><thead><tr><th>Release</th><th>Indicator</th><th>Impact</th>` +

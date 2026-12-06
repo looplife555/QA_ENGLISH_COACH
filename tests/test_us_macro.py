@@ -744,3 +744,184 @@ class GatePlanTest(unittest.TestCase):
         self.assertEqual(leverage2, 3.0)                  # capped
         self.assertEqual(um._plan_sizing(None, 2000.0), (None, None, None))
         self.assertEqual(um._plan_sizing(100000.0, None), (None, None, None))
+
+
+class ProvenanceNarwhalTest(unittest.TestCase):
+    """P1 point-in-time provenance + P3 Narwhal adapter (mocked)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        os.environ['ASTRO_CACHE_DIR'] = self.tmp.name
+        os.environ['FRED_API_KEY'] = 'test-key'
+        os.environ.pop('US_MACRO_FF_URLS', None)
+        os.environ.pop('TRADINGECONOMICS_API_KEY', None)
+        os.environ.pop('NARWHAL_API_KEY', None)
+        os.environ.pop('US_MACRO_NARWHAL_BACKFILL_DAYS', None)
+        self.addCleanup(os.environ.pop, 'ASTRO_CACHE_DIR', None)
+        self.addCleanup(os.environ.pop, 'FRED_API_KEY', None)
+        um.reset_state()
+        um.HISTORY_DAYS = 100000
+        patcher = mock.patch.object(um, '_http_json', side_effect=fake_http)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_capture_stamps_and_revisions(self):
+        um.refresh(force=True)
+        history = um.load_history()
+        cpi = next(e for e in history
+                   if e['indicator'] == 'cpi' and e['released'])
+        self.assertTrue(cpi['forecast_captured_at'])
+        self.assertTrue(cpi['actual_captured_at'])
+        datetime.fromisoformat(cpi['forecast_captured_at'])
+        datetime.fromisoformat(cpi['actual_captured_at'])
+        first_forecast_stamp = cpi['forecast_captured_at']
+        first_actual_stamp = cpi['actual_captured_at']
+
+        # An unchanged re-refresh must NOT slide first-capture stamps forward.
+        um.refresh(force=True)
+        cpi2 = next(e for e in um.load_history()
+                    if e['key'] == cpi['key'])
+        self.assertEqual(cpi2['forecast_captured_at'], first_forecast_stamp)
+        self.assertEqual(cpi2['actual_captured_at'], first_actual_stamp)
+
+        # Consensus change: new value + new capture stamp (latest wins).
+        original = schedule_fixture
+
+        def changed_schedule():
+            rows = original()
+            for row in rows:
+                if row.get('title') == 'CPI y/y':
+                    row['forecast'] = '3.2%'
+            return rows
+
+        with mock.patch(f'{__name__}.schedule_fixture',
+                        side_effect=changed_schedule):
+            um.refresh(force=True)
+        cpi3 = next(e for e in um.load_history() if e['key'] == cpi['key'])
+        self.assertAlmostEqual(cpi3['forecast'], 3.2, places=6)
+        self.assertNotEqual(cpi3['forecast_captured_at'], first_forecast_stamp)
+        self.assertFalse(cpi3.get('revised'))
+
+        # Publisher revision (BLS index changes): superseded value preserved.
+        original_bls = bls_fixture
+
+        def changed_bls():
+            fixture = original_bls()
+            points = fixture['CUSR0000SA0']
+            points[-1] = [points[-1][0], points[-1][1] + 0.6]
+            return fixture
+
+        with mock.patch(f'{__name__}.bls_fixture',
+                        side_effect=changed_bls):
+            um.refresh(force=True)
+        cpi4 = next(e for e in um.load_history() if e['key'] == cpi['key'])
+        self.assertTrue(cpi4['revised'])
+        self.assertEqual(cpi4['previous_revised_from'], cpi3['actual'])
+        self.assertNotEqual(cpi4['actual'], cpi3['actual'])
+        self.assertTrue(cpi4['versions'])
+        last_version = cpi4['versions'][-1]
+        self.assertEqual(last_version['actual'], cpi3['actual'])
+        self.assertEqual(last_version['source'], 'bls')
+        self.assertEqual(last_version['captured_at'],
+                         cpi3['actual_captured_at'])
+
+    def test_narwhal_adapter(self):
+        um.reset_state()
+        # not configured -> honest empty state
+        self.assertEqual(um.fetch_narwhal(force=True), {})
+        self.assertEqual(um._cache['last_error'].get('narwhal'),
+                         'NARWHAL_API_KEY not set')
+        self.assertFalse(um.status_sources()['narwhal']['configured'])
+
+        list_payload = {
+            'releases': [
+                {'release_id': 'r-ism', 'name': 'ISM Manufacturing PMI',
+                 'at': '2026-11-02T10:00:00Z', 'importance': 2},
+                {'release_id': 'r-oil', 'name': 'Crude Oil Inventories',
+                 'at': '2026-11-04T15:30:00Z'},
+                {'release_id': 'r-nfp', 'name': 'Non-Farm Employment Change',
+                 'at': '2026-11-06T13:30:00Z', 'importance': 3},
+            ],
+            'next_cursor': None}
+        details = {
+            'r-ism': {'release_id': 'r-ism', 'name': 'ISM Manufacturing PMI',
+                      'at': '2026-11-02T10:00:00Z', 'version': 'v3',
+                      'observed_at': '2026-11-03T10:00:00Z', 'importance': 2,
+                      'values': [
+                          {'measure': 'PMI', 'actual': '54.1',
+                           'consensus': '50.0', 'previous': '49.0',
+                           'provisional': False},
+                          {'measure': 'PMI', 'actual': '999',
+                           'consensus': '50.0', 'previous': '49.0',
+                           'provisional': True}]},
+            'r-nfp': {'release_id': 'r-nfp',
+                      'name': 'Non-Farm Employment Change',
+                      'at': '2026-11-06T13:30:00Z', 'version': 'final',
+                      'observed_at': '2026-11-06T13:30:00Z', 'importance': 3,
+                      'values': [
+                          {'measure': 'Payrolls', 'actual': '92K',
+                           'consensus': '60K', 'previous': '165K',
+                           'provisional': False}]},
+        }
+        detail_calls = []
+
+        def narwhal_http(url, **kwargs):
+            if 'narwhalapi.com' in url:
+                auth = (kwargs.get('headers') or {}).get('Authorization', '')
+                self.assertTrue(auth.startswith('Bearer test-narwhal-key'))
+                if '/calendar/' in url:
+                    rid = url.split('/calendar/')[1].split('?')[0]
+                    detail_calls.append(rid)
+                    return details[rid]
+                return list_payload
+            return fake_http(url, **kwargs)
+
+        os.environ['NARWHAL_API_KEY'] = 'test-narwhal-key'
+        os.environ['US_MACRO_NARWHAL_SLEEP'] = '0'
+        os.environ['US_MACRO_NARWHAL_BACKFILL_DAYS'] = '120'
+        try:
+            with mock.patch.object(um, '_http_json', side_effect=narwhal_http):
+                rows = um.fetch_narwhal(force=True)
+                # unmapped releases never cost a detail call
+                self.assertNotIn('r-oil', detail_calls)
+                self.assertIn(('pmi_mfg', 'index', '2026-11-02'), rows)
+                self.assertEqual(
+                    rows[('pmi_mfg', 'index', '2026-11-02')]['actual'], 54.1)
+                self.assertEqual(
+                    rows[('pmi_mfg', 'index', '2026-11-02')]['version'], 'v3')
+                self.assertIn(('nfp', 'level', '2026-11-06'), rows)
+                # provisional values are never accepted
+                self.assertTrue(all(v['actual'] != 999 for v in rows.values()))
+
+                # attach path: aggregator fills a release with no official source
+                um._cache['narwhal'] = (time.time(), rows)
+                raw = {'title': 'ISM Manufacturing PMI',
+                       'date': '2026-11-02T10:00:00-05:00', 'impact': 'High',
+                       'forecast': '50.0', 'previous': '49.0'}
+                record = um.evaluate_event(raw, 'pmi_mfg', 'index',
+                                           now_ts=time.time())
+                self.assertEqual(record['actual'], 54.1)
+                self.assertEqual(record['actual_source'], 'narwhal')
+                self.assertEqual(record['actual_version'], 'v3')
+                self.assertTrue(record['actual_observed_at'])
+
+                # refresh: official publisher beats the aggregator, and the
+                # past ISM backfills from Narwhal (not in the FF schedule)
+                result = um.refresh(force=True)
+            nfp = next(e for e in result['events']
+                       if e['indicator'] == 'nfp' and e['released'])
+            self.assertEqual(nfp['actual_source'], 'bls')
+            nw_backfilled = [e for e in result['backfilled']
+                             if e['indicator'] == 'pmi_mfg']
+            self.assertEqual(len(nw_backfilled), 1)
+            self.assertTrue(nw_backfilled[0]['backfilled'])
+            self.assertEqual(nw_backfilled[0]['actual_source'], 'narwhal')
+            self.assertEqual(nw_backfilled[0]['actual_version'], 'v3')
+            sources = result['sources']
+            self.assertTrue(sources['narwhal']['configured'])
+        finally:
+            os.environ.pop('NARWHAL_API_KEY', None)
+            os.environ.pop('US_MACRO_NARWHAL_SLEEP', None)
+            os.environ.pop('US_MACRO_NARWHAL_BACKFILL_DAYS', None)
+            um.reset_state()
