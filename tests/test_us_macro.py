@@ -160,6 +160,18 @@ class MacroModuleTest(unittest.TestCase):
                          ('claims', 'level'))
         self.assertIsNone(um.map_event({'title': 'CPI m/m'}))
         self.assertIsNone(um.map_event({'title': 'Crude Oil Inventories'}))
+        # FF vintage titles (19y dataset evidence): all three are gdp,
+        # the price-index siblings and other near-misses stay unmapped
+        for title in ('Advance GDP q/q', 'Prelim GDP q/q', 'Final GDP q/q',
+                      'Revised GDP q/q'):
+            self.assertEqual(um.map_event({'title': title}), ('gdp', 'q/q'),
+                             title)
+        self.assertIsNone(um.map_event({'title': 'Advance GDP Price Index q/q'}))
+        self.assertEqual(um.map_event({'title': 'HPI m/m'}), ('hpi', 'm/m'))
+        self.assertEqual(um.map_event({'title': 'S&P/CS Composite-20 HPI y/y'}),
+                         ('hpi', 'y/y'))
+        self.assertIsNone(um.map_event({'title': 'PPI m/m'}))
+        self.assertIsNone(um.map_event({'title': 'Mortgage Delinquencies'}))
 
     def test_refresh_attaches_actuals_from_providers(self):
         result = um.refresh(force=True)
