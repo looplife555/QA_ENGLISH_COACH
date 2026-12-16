@@ -1792,7 +1792,7 @@ HTML_PAGE = """<!doctype html>
     </div>
 
     <div class="panel">
-      <h2>Indicators <span class="muted">· experimental candle-based indicators</span></h2>
+      <h2>Indicators <span class="muted">· Sierra Chart + ExoCharts</span></h2>
       <p class="muted">The legacy footprint, CVD, open interest and long/short values here are simulated estimates from candles, not exchange data. Volume profile uses candle closes; TPO is a close-only approximation. For trade-based data, use the Order Flow tab.</p>
       <div class="controls" style="flex-wrap:wrap;gap:8px" id="indicatorToggles"></div>
     </div>
