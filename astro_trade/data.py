@@ -11,7 +11,7 @@ from __future__ import annotations
 import csv
 import math
 import random
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 # Ready-made demo datasets (all synthetic, seeded for reproducibility).
 DATASETS: dict[str, dict] = {
@@ -176,12 +176,18 @@ def load_csv(path: str) -> list[dict]:
                 close = float(raw_close.strip())
             except (ValueError, AttributeError) as exc:
                 raise ValueError(f"Bad row: {raw_date!r}, {raw_close!r}") from exc
-            high = float(row[reader.fieldnames[hi]].strip()) if hi is not None else close
-            low = float(row[reader.fieldnames[li]].strip()) if li is not None else close
-            open_price = float(row[reader.fieldnames[oi]].strip()) if oi is not None else close
-            volume = float(row[reader.fieldnames[vi]].strip()) if vi is not None else 1.0
-            if volume <= 0:
-                volume = 1.0
+            try:
+                high = float(row[reader.fieldnames[hi]].strip()) if hi is not None else close
+                low = float(row[reader.fieldnames[li]].strip()) if li is not None else close
+                open_price = float(row[reader.fieldnames[oi]].strip()) if oi is not None else close
+                volume = float(row[reader.fieldnames[vi]].strip()) if vi is not None else 0.0
+            except (ValueError, AttributeError, KeyError) as exc:
+                raise ValueError("Invalid OHLCV values") from exc
+            if not all(math.isfinite(v) for v in (open_price, high, low, close, volume)) or min(open_price, high, low, close) <= 0 or volume < 0:
+                raise ValueError("Prices must be finite and positive and volume non-negative")
+            if low > min(open_price, close) or high < max(open_price, close) or low > high:
+                raise ValueError("OHLC values are inconsistent")
+            d = d.replace(tzinfo=timezone.utc) if d.tzinfo is None else d.astimezone(timezone.utc)
             typical = (high + low + close) / 3.0
             vwap = typical
             rows.append({
@@ -203,8 +209,7 @@ def get_dataset(key: str) -> list[dict]:
     """Resolve a named dataset into price points.
 
     Supports the demo datasets plus live Binance sources (btc_live,
-    eth_live) - see astro_trade.live. Live fetches degrade to the
-    seeded synthetic series if the network is unavailable.
+    eth_live) - see astro_trade.live. Returns an empty list when live feeds fail.
     """
     if key in DATASETS:
         cfg = DATASETS[key]
@@ -212,6 +217,5 @@ def get_dataset(key: str) -> list[dict]:
     # Live Binance sources (imported lazily to avoid a circular import).
     if key in ("btc_live", "eth_live"):
         from .live import fetch_live_series
-        symbol = "BTCUSDT" if key == "btc_live" else "ETHUSDT"
-        return fetch_live_series(symbol=symbol, tf="1d", days=365)
+        return fetch_live_series(key, tf="1d", days=365, allow_synthetic=False)
     raise KeyError(f"Unknown dataset {key!r}. Available: {list(DATASETS)} + ['btc_live', 'eth_live']")

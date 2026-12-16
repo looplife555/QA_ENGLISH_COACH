@@ -3,12 +3,24 @@ __pycache__/
 *.pyc
 .venv/
 venv/
+.venv-windows/
+.venv-macos/
+build/
+dist/
+*.spec
 
 # AstroTrade uploads and runtime data
 data/uploads/
+data/workspaces/
 data/backtest_*.csv
 astro_trade/.cache/
 
 # OS
 .DS_Store
 Thumbs.db
+
+# Generated datasets, runtime cache and local smoke tooling
+# (datasets stay out of Git per repo convention; see GEX_FLOW.md / MACRO_BACKTEST*.md)
+data/macro_backtest/
+data/cache/
+.arena/

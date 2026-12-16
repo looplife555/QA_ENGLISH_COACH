@@ -1,0 +1,3 @@
+-r requirements-astrotrade.txt
+pywebview>=5.4,<7
+pyinstaller>=6.0,<7

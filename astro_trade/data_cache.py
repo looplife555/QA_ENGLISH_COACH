@@ -17,10 +17,11 @@ Cache files are stored in astro_trade/.cache/ (gitignored).
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 
-CACHE_DIR = Path(__file__).parent / ".cache"
+CACHE_DIR = Path(os.environ.get("ASTRO_CACHE_DIR", Path(__file__).parent / ".cache"))
 
 CACHE_SUFFIX = ".json"
 
