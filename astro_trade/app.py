@@ -39,6 +39,7 @@ from .orderflow import (OrderFlowError, MAX_CSV_BYTES, parse_csv, build_snapshot
 from . import workspaces
 from . import markettrace
 from . import us_macro
+from . import gex_flow
 from .free_market_data import MarketDataError, fetch_alpha_daily
 
 UPLOAD_DIR = Path(os.environ.get("ASTRO_UPLOAD_DIR", "data/uploads"))
@@ -919,6 +920,40 @@ def api_macro_heatmap(days: int = 30):
     return us_macro.heatmap(days=days)
 
 
+@app.get("/api/gex/status")
+def api_gex_status():
+    """Provider state for the GEX / whale panel (honest, no secrets)."""
+    return gex_flow.status()
+
+
+@app.get("/api/gex")
+def api_gex(symbol: str = "BTC", mode: str = "0dte"):
+    """Gamma exposure ladder: mode = 0dte | synthetic | static."""
+    try:
+        return gex_flow.gex(symbol, mode)
+    except gex_flow.GexError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=exc.status)
+
+
+@app.get("/api/gex/whales")
+def api_gex_whales(currency: str = "BTC", limit: int = 50):
+    """Deribit option trades at or above the whale notional threshold."""
+    try:
+        return gex_flow.whales(currency, limit)
+    except gex_flow.GexError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=exc.status)
+
+
+@app.get("/api/gex/flow")
+def api_gex_flow(symbol: str = "BTC", mode: str = "0dte",
+                 band_pct: float = 0.15):
+    """Binance trade flow inside a band around each GEX key level."""
+    try:
+        return gex_flow.flow_around(symbol, mode, band_pct)
+    except gex_flow.GexError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=exc.status)
+
+
 @app.get("/api/workspaces")
 def api_workspaces():
     return {"workspaces": workspaces.list_saved()}
@@ -1532,6 +1567,7 @@ HTML_PAGE = """<!doctype html>
   <div class="tab" id="tabLive">⚡ Live Feed</div>
   <div class="tab" id="tabMarketTrace">MarketTrace</div>
   <div class="tab" id="tabMacro">US Macro</div>
+  <div class="tab" id="tabGex">Ω GEX</div>
 </div>
 
 <main>
@@ -1895,6 +1931,50 @@ HTML_PAGE = """<!doctype html>
     <div class="panel"><h2>Surprise heatmap <span class="muted">· green = bullish surprise, red = bearish surprise, direction-adjusted · hover a cell for actual vs forecast</span></h2><div id="mcHeatOut" class="table-wrap muted">Not loaded.</div></div>
     <div class="panel"><h2>Upcoming &amp; recent releases</h2><div id="mcCalOut" class="table-wrap muted">Not loaded.</div></div>
   </div><!-- /view-macro -->
+
+  <!-- ===================== GEX VIEW ===================== -->
+  <div id="view-gex" style="display:none">
+    <div class="panel">
+      <h2>GEX <span class="muted">· gamma exposure real time · free Deribit chain + Binance order flow · informational, not advice</span></h2>
+      <div class="controls">
+        <label class="ctl">Symbol
+          <select id="gexSym"><option>BTC</option><option>ETH</option><option>SOL</option></select>
+        </label>
+        <label class="ctl">Mode
+          <select id="gexMode">
+            <option value="0dte">0DTE · today's expiries (OI)</option>
+            <option value="synthetic">Synthetic · volume-weighted</option>
+            <option value="static">Static · day snapshot, all expiries</option>
+          </select>
+        </label>
+        <label class="ctl">Flow band
+          <select id="gexBand">
+            <option value="0.10">±0.10%</option>
+            <option value="0.15" selected>±0.15%</option>
+            <option value="0.25">±0.25%</option>
+          </select>
+        </label>
+        <button id="gexRefresh">Refresh</button>
+        <span id="gexStatus" class="muted">Loading GEX…</span>
+      </div>
+      <p class="muted">Modes: <b>0DTE</b> = OI-weighted gamma of expiries within 24h · <b>Synthetic</b> = gamma weighted by recent trade volume (positioning inferred from flow, not stored OI) · <b>Static</b> = OI-weighted all-expiry gamma frozen at the first fetch of the UTC day. Whale alerts = Deribit option trades ≥ threshold (ASTRO_GEX_WHALE_USD, default $250k), printed as gold diamonds on the Live Feed chart. Sources &amp; formulas: GEX_FLOW.md.</p>
+    </div>
+    <div class="grid2-wide">
+      <div class="panel">
+        <h2>GEX ladder <span class="muted">· $ per 1% spot move by strike</span></h2>
+        <canvas id="gexChart" style="height:360px"></canvas>
+        <div id="gexStats" class="legend muted"></div>
+      </div>
+      <div class="panel">
+        <h2>Key levels &amp; order flow <span class="muted">· Binance trades inside the band around each level</span></h2>
+        <div id="gexFlowOut" class="table-wrap muted">Not loaded.</div>
+      </div>
+    </div>
+    <div class="panel">
+      <h2>Options whale alerts <span class="muted">· real-time Deribit prints above threshold · shown on the Live Feed chart</span></h2>
+      <div id="gexWhaleOut" class="table-wrap muted">No whale trades yet.</div>
+    </div>
+  </div><!-- /view-gex -->
 </main>
 </div><!-- /container -->
 
@@ -1906,8 +1986,8 @@ let selected = "combined";
 const $ = id => document.getElementById(id);
 
 function switchTab(which) {
-  const tabs = { backtest: "tabBacktest", live: "tabLive", charts: "tabCharts", orderflow: "tabOrderflow", markettrace: "tabMarketTrace", macro: "tabMacro" };
-  const views = { backtest: "view-backtest", live: "view-live", charts: "view-charts", orderflow: "view-orderflow", markettrace: "view-markettrace", macro: "view-macro" };
+  const tabs = { backtest: "tabBacktest", live: "tabLive", charts: "tabCharts", orderflow: "tabOrderflow", markettrace: "tabMarketTrace", macro: "tabMacro", gex: "tabGex" };
+  const views = { backtest: "view-backtest", live: "view-live", charts: "view-charts", orderflow: "view-orderflow", markettrace: "view-markettrace", macro: "view-macro", gex: "view-gex" };
   document.querySelectorAll(".tab").forEach(t => t.classList.remove("active"));
   $(tabs[which]).classList.add("active");
   Object.values(views).forEach(v => $(v).style.display = "none");
@@ -1934,6 +2014,8 @@ function switchTab(which) {
   }
   if (which === "markettrace") initMarketTrace();
   if (which === "macro") initMacro();
+  if (which === "gex") initGex();
+  stopWhalePollingIfIdle();
 }
 
 let _chartsLoaded = false;
@@ -1951,6 +2033,10 @@ function setupCanvas(cv) {
 window.addEventListener("resize", () => {
   if (DATA) { setupCanvas($("chart")); draw(); }
   setupCanvas($("liveChart"));
+  if (window._GEX && $("view-gex").style.display !== "none") {
+    setupCanvas($("gexChart"));
+    drawGexLadder(window._GEX);
+  }
   if (EQUITY_DATA && $('view-charts').style.display !== 'none') drawEquityChart();
 });
 
@@ -1975,6 +2061,7 @@ async function init() {
   $("tabOrderflow").addEventListener("click", () => switchTab("orderflow"));
   $("tabMarketTrace").addEventListener("click", () => switchTab("markettrace"));
   $("tabMacro").addEventListener("click", () => switchTab("macro"));
+  $("tabGex").addEventListener("click", () => switchTab("gex"));
   $("ofLoad").addEventListener("click", () => loadOrderflow(false));
   $("ofUpload").addEventListener("click", () => loadOrderflow(true));
   initFootprint();
@@ -2570,6 +2657,35 @@ function drawLiveChart(d) {
     ctx.fillText(ev.price.toLocaleString(undefined, {maximumFractionDigits: 0}), xx, isBuy ? yy + 34 : yy - 30);
   });
 
+  // Options whale alerts (Deribit prints) as gold diamonds on the chart.
+  (typeof WHALE_ALERTS !== "undefined" ? WHALE_ALERTS : []).forEach(w => {
+    const targetMs = new Date(w.ts).getTime();
+    let closestIdx = 0, closestDist = Infinity;
+    for (let i = 0; i < n; i++) {
+      const dist = Math.abs(new Date(hist[i].date).getTime() - targetMs);
+      if (dist < closestDist) { closestDist = dist; closestIdx = i; }
+    }
+    if (closestDist > 6 * 86400000) return;
+    const xx = x(closestIdx), yy = yp(w.spot);
+    const size = Math.min(10, 6 + Math.log10(Math.max(w.notional_usd, 1e5) / 1e5) * 2.4);
+    ctx.save();
+    ctx.translate(xx, yy);
+    ctx.rotate(Math.PI / 4);
+    ctx.fillStyle = "#e3b341";
+    ctx.strokeStyle = "#6b4f12";
+    ctx.lineWidth = 1;
+    ctx.fillRect(-size / 2, -size / 2, size, size);
+    ctx.strokeRect(-size / 2, -size / 2, size, size);
+    ctx.restore();
+    const usd = w.notional_usd >= 1e6
+      ? "$" + (w.notional_usd / 1e6).toFixed(1) + "M"
+      : "$" + Math.round(w.notional_usd / 1e3) + "K";
+    ctx.fillStyle = "#e3b341";
+    ctx.font = "9px sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText(usd, xx, yy - size - 5);
+  });
+
   // Current price dot at the right edge.
   const lastPrice = prices[n - 1];
   const lastY = yp(lastPrice);
@@ -2598,6 +2714,8 @@ async function fetchLiveSession() {
   const d = await r.json();
   if (d.error) throw new Error(d.error);
   _liveSessionData = d;
+  startWhalePolling();
+  void pollWhales();
   setupCanvas($("liveChart"));
   drawLiveChart(d);
   renderLivePosition(d);
@@ -3865,9 +3983,229 @@ function initMacro() {
   mcRefreshAll();
 }
 
+// ---------------- GEX · order flow around key levels · whale alerts --------
+let _gexStarted = false;
+let _gexTimer = null;
+let _whaleTimer = null;
+let _gexLoading = false;
+const WHALE_ALERTS = [];
+
+function initGex() {
+  if (_gexStarted) return;
+  _gexStarted = true;
+  $("gexRefresh").addEventListener("click", gexRefreshAll);
+  for (const id of ["gexSym", "gexMode", "gexBand"]) {
+    $(id).addEventListener("change", gexRefreshAll);
+  }
+  gexRefreshAll();
+}
+
+function gexStartTimers() {
+  if (!_gexTimer) _gexTimer = setInterval(() => {
+    if ($("view-gex").style.display !== "none") gexRefreshAll();
+  }, 30000);
+}
+
+function fmtGexUsd(v) {
+  const n = Number(v) || 0;
+  const sign = n < 0 ? "-" : "";
+  const a = Math.abs(n);
+  if (a >= 1e9) return sign + "$" + (a / 1e9).toFixed(2) + "B";
+  if (a >= 1e6) return sign + "$" + (a / 1e6).toFixed(2) + "M";
+  if (a >= 1e3) return sign + "$" + (a / 1e3).toFixed(1) + "K";
+  return sign + "$" + a.toFixed(0);
+}
+
+async function gexRefreshAll() {
+  if (_gexLoading) return;
+  _gexLoading = true;
+  const statusEl = $("gexStatus");
+  statusEl.textContent = "Refreshing GEX\u2026";
+  try {
+    const stR = await fetch("/api/gex/status");
+    const st = await stR.json();
+    const sym = $("gexSym").value;
+    const mode = $("gexMode").value;
+    const gR = await fetch(`/api/gex?symbol=${encodeURIComponent(sym)}&mode=${encodeURIComponent(mode)}`);
+    const g = await gR.json();
+    if (!gR.ok || g.error) throw new Error(g.error || `HTTP ${gR.status}`);
+    renderGex(g);
+    const flowR = await fetch(`/api/gex/flow?symbol=${encodeURIComponent(sym)}&mode=${encodeURIComponent(mode)}&band_pct=${encodeURIComponent($("gexBand").value)}`);
+    const flow = await flowR.json();
+    if (flowR.ok && !flow.error) renderGexFlow(flow);
+    else $("gexFlowOut").innerHTML = `<span class="err">${esc(flow.error || "flow unavailable")}</span>`;
+    const bits = [`source ${g.source}`, `${g.instruments} instruments`,
+                  `${g.expiries.length} expiries`];
+    if (st && st.mock) bits.push("MOCK (ASTRO_GEX_MOCK)");
+    statusEl.textContent = bits.join(" \u00b7 ") + ` \u00b7 ${g.as_of}`;
+    startWhalePolling();
+    await pollWhales();
+  } catch (e) {
+    statusEl.innerHTML = `<span class="err">${esc(e.message)}</span>`;
+  } finally {
+    _gexLoading = false;
+    gexStartTimers();
+  }
+}
+
+function renderGex(g) {
+  window._GEX = g;
+  const bits = [
+    `spot ${Number(g.spot).toLocaleString(undefined, {maximumFractionDigits: 2})}`,
+    `net GEX ${fmtGexUsd(g.net_gex)}/1%`,
+    `flip ${g.flip != null ? Number(g.flip).toLocaleString() : "\u2014"}`,
+    `call wall ${Number(g.call_wall).toLocaleString()}`,
+    `put wall ${Number(g.put_wall).toLocaleString()}`,
+  ];
+  if (g.mode === "static" && g.frozen_at) bits.push(`frozen ${g.frozen_at}`);
+  $("gexStats").textContent = bits.join(" \u00b7 ");
+  setupCanvas($("gexChart"));
+  drawGexLadder(g);
+}
+
+function drawGexLadder(g) {
+  const cv = $("gexChart"), ctx = cv.getContext("2d");
+  const W = cv.width / (window.devicePixelRatio || 1), H = cv.height / (window.devicePixelRatio || 1);
+  const PAD = {l: 74, r: 92, t: 10, b: 18};
+  ctx.clearRect(0, 0, W, H);
+  const levels = (g.levels || []).slice().sort((a, b) => b.strike - a.strike);
+  if (!levels.length) {
+    ctx.fillStyle = "#8b949e"; ctx.font = "13px sans-serif"; ctx.textAlign = "left";
+    ctx.fillText("No strikes for this mode.", PAD.l, H / 2);
+    return;
+  }
+  const maxAbs = Math.max(...levels.map(l => Math.abs(l.gex)), 1);
+  const n = levels.length;
+  const rowH = (H - PAD.t - PAD.b) / n;
+  const cx = PAD.l + (W - PAD.l - PAD.r) / 2;
+  const half = (W - PAD.l - PAD.r) / 2 - 6;
+  const barH = Math.max(3, Math.min(rowH * 0.66, 14));
+  ctx.strokeStyle = "#484f58"; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(cx, PAD.t); ctx.lineTo(cx, H - PAD.b); ctx.stroke();
+  levels.forEach((l, i) => {
+    const y = PAD.t + rowH * i + rowH / 2;
+    const len = Math.abs(l.gex) / maxAbs * half;
+    ctx.fillStyle = l.gex >= 0 ? "#3fb950" : "#f85149";
+    ctx.fillRect(l.gex >= 0 ? cx : cx - len, y - barH / 2, len, barH);
+    ctx.fillStyle = "#8b949e"; ctx.font = "10px sans-serif"; ctx.textAlign = "right";
+    ctx.fillText(Number(l.strike).toLocaleString(), PAD.l - 6, y + 3);
+    if (l.kind === "call_wall" || l.kind === "put_wall" || l.kind === "flip") {
+      ctx.fillStyle = "#e3b341"; ctx.textAlign = "left";
+      ctx.fillText(l.kind.replace("_", " ").toUpperCase(), W - PAD.r + 6, y + 3);
+    }
+    ctx.fillStyle = "#6e7681"; ctx.textAlign = "left";
+    ctx.fillText(fmtGexUsd(l.gex),
+                 cx + (l.gex >= 0 ? len + 4 : -len - 48), y + 3);
+  });
+  const strikes = levels.map(l => l.strike);
+  const yFor = price => {
+    if (price >= strikes[0]) return PAD.t + rowH / 2;
+    if (price <= strikes[strikes.length - 1]) return H - PAD.b - rowH / 2;
+    for (let i = 0; i < strikes.length - 1; i++) {
+      if (price <= strikes[i] && price >= strikes[i + 1]) {
+        const gap = (strikes[i] - strikes[i + 1]) || 1;
+        const frac = (strikes[i] - price) / gap;
+        return PAD.t + rowH * i + rowH / 2 + frac * rowH;
+      }
+    }
+    return null;
+  };
+  const spotY = yFor(g.spot);
+  if (spotY != null) {
+    ctx.strokeStyle = "#58a6ff"; ctx.setLineDash([4, 4]); ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(PAD.l, spotY); ctx.lineTo(W - PAD.r, spotY); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = "#58a6ff"; ctx.font = "10px sans-serif"; ctx.textAlign = "left";
+    ctx.fillText(`spot ${Number(g.spot).toLocaleString()}`, W - PAD.r + 6, spotY + 3);
+  }
+  ctx.fillStyle = "#8b949e"; ctx.font = "9px sans-serif"; ctx.textAlign = "left";
+  ctx.fillText("GEX per 1% spot move by strike (Deribit chain)", PAD.l, H - 4);
+}
+
+function renderGexFlow(flow) {
+  const levels = flow.levels || [];
+  if (!levels.length) {
+    $("gexFlowOut").innerHTML = '<span class="muted">No key levels.</span>';
+    return;
+  }
+  const maxDelta = Math.max(...levels.map(l => Math.abs(l.delta_qty)), 1e-9);
+  const kindBadge = k =>
+    k === "call_wall" ? '<span style="color:#3fb950">CALL WALL</span>'
+    : k === "put_wall" ? '<span style="color:#f85149">PUT WALL</span>'
+    : k === "flip" ? '<span style="color:#e3b341">FLIP</span>'
+    : '<span class="muted">key</span>';
+  const rows = levels.map(l => {
+    const w = Math.abs(l.delta_qty) / maxDelta * 46;
+    const positive = l.delta_qty >= 0;
+    const bar = `<span style="display:inline-block;vertical-align:middle;width:${Math.max(2, w).toFixed(1)}%;height:10px;background:${positive ? "#3fb950" : "#f85149"}"></span>`;
+    const imb = l.imbalance === "inf" ? "\u221e"
+      : (l.imbalance == null ? "\u2014" : Number(l.imbalance).toFixed(2));
+    return `<tr><td>${kindBadge(l.kind)}</td>
+      <td>${Number(l.strike).toLocaleString()}</td>
+      <td>${fmtGexUsd(l.gex)}</td>
+      <td>${fmtGexUsd(l.buy_notional)}</td>
+      <td>${fmtGexUsd(l.sell_notional)}</td>
+      <td>${bar} ${fmtGexUsd(l.delta_qty * l.strike)}</td>
+      <td>${imb}</td><td>${l.count}</td></tr>`;
+  }).join("");
+  $("gexFlowOut").innerHTML = `<table><thead><tr><th>Level</th><th>Strike</th><th>GEX/1%</th><th>Buy</th><th>Sell</th><th>Delta</th><th>Imb</th><th>Trades</th></tr></thead><tbody>${rows}</tbody></table>
+    <p class="muted">Window: ${flow.window.trades} aggTrades \u00b7 band \u00b1${flow.band_pct}% \u00b7 source ${flow.source} \u00b7 ${flow.as_of}</p>`;
+}
+
+function renderWhales() {
+  const el = $("gexWhaleOut");
+  if (!WHALE_ALERTS.length) {
+    el.innerHTML = '<span class="muted">No whale trades yet \u2014 polling Deribit\u2026</span>';
+    return;
+  }
+  const rows = WHALE_ALERTS.slice(0, 30).map(w => {
+    const when = new Date(w.ts).toLocaleTimeString();
+    const side = w.side === "buy"
+      ? '<span style="color:#3fb950">BUY</span>'
+      : '<span style="color:#f85149">SELL</span>';
+    return `<tr><td>${esc(when)}</td><td>${side}</td><td>${fmtGexUsd(w.notional_usd)}</td>
+      <td>${fmtGexUsd(w.premium_usd)}</td>
+      <td>${Number(w.strike).toLocaleString()} ${w.right === "call" ? "C" : "P"} \u00b7 ${esc(w.expiry)}</td>
+      <td>${w.iv != null ? (w.iv * 100).toFixed(1) + "%" : "\u2014"}</td>
+      <td>${Number(w.spot).toLocaleString()}</td></tr>`;
+  }).join("");
+  el.innerHTML = `<table><thead><tr><th>Time</th><th>Side</th><th>Notional</th><th>Premium</th><th>Contract</th><th>IV</th><th>Spot</th></tr></thead><tbody>${rows}</tbody></table>
+    <p class="muted">${WHALE_ALERTS.length} whale print(s) \u2265 threshold \u00b7 gold diamonds appear on the Live Feed chart.</p>`;
+}
+
+async function pollWhales() {
+  try {
+    const sym = $("gexSym") ? $("gexSym").value : "BTC";
+    const r = await fetch(`/api/gex/whales?currency=${encodeURIComponent(sym)}&limit=50`);
+    const d = await r.json();
+    if (!r.ok || d.error) return;
+    let added = 0;
+    for (const w of d.whales || []) {
+      if (!WHALE_ALERTS.some(x => x.id === w.id)) { WHALE_ALERTS.push(w); added++; }
+    }
+    WHALE_ALERTS.sort((a, b) => b.ts_ms - a.ts_ms);
+    if (WHALE_ALERTS.length > 100) WHALE_ALERTS.length = 100;
+    if ($("view-gex").style.display !== "none") renderWhales();
+    if (added && _liveSessionData) drawLiveChart(_liveSessionData);
+  } catch (e) { /* whale polling is best-effort */ }
+}
+
+function startWhalePolling() {
+  if (!_whaleTimer) _whaleTimer = setInterval(pollWhales, 5000);
+}
+
+function stopWhalePollingIfIdle() {
+  const gexOpen = $("view-gex").style.display !== "none";
+  const liveOn = $("view-live").style.display !== "none" && !!_liveSessionData;
+  if (!gexOpen && !liveOn && _whaleTimer) {
+    clearInterval(_whaleTimer);
+    _whaleTimer = null;
+  }
+}
+
 // Saved workspace layouts. Snapshots / CSV files are intentionally not saved.
-const WS_TABS = {backtest:'tabBacktest', charts:'tabCharts', orderflow:'tabOrderflow', live:'tabLive', markettrace:'tabMarketTrace', macro:'tabMacro'};
-const WS_CONTROLS = ['ofSource','ofSymbol','ofStep','ofInterval','ofMin','ofMax','ofSide','ofStart','ofEnd','ofRatio','ofStack','ofMarker','ofSessionHour','ofTpoMinutes','ofBarType','ofThreshold','fpMode','fpUnit','fpBars','fpPoc','fpImbalance','fpVolumePane','fpDeltaPane','fpCvdPane','wsLink','mtSymbol','mcRange'];
+const WS_TABS = {backtest:'tabBacktest', charts:'tabCharts', orderflow:'tabOrderflow', live:'tabLive', markettrace:'tabMarketTrace', macro:'tabMacro', gex:'tabGex'};
+const WS_CONTROLS = ['ofSource','ofSymbol','ofStep','ofInterval','ofMin','ofMax','ofSide','ofStart','ofEnd','ofRatio','ofStack','ofMarker','ofSessionHour','ofTpoMinutes','ofBarType','ofThreshold','fpMode','fpUnit','fpBars','fpPoc','fpImbalance','fpVolumePane','fpDeltaPane','fpCvdPane','wsLink','mtSymbol','mcRange','gexSym','gexMode','gexBand'];
 const wsHashId = new URLSearchParams(location.hash.slice(1)).get('workspace');
 let workspaceId = /^[a-z0-9-]{1,64}$/.test(wsHashId || '') ? wsHashId : 'main';
 let workspaceReady = false;
